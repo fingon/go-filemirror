@@ -58,7 +58,7 @@ func run() error {
 	}
 
 	if tgt.Type == target.TargetTypeLocal {
-		m := mirror.NewMirror(localFS, localFS, tgt.Path, tgt.Path, CLI.Bidirectional, CLI.Verbose, CLI.DryRun, jobs)
+		m := mirror.NewMirror(localFS, localFS, localPath, tgt.Path, CLI.Bidirectional, CLI.Verbose, CLI.DryRun, jobs)
 		return m.Sync(CLI.Files)
 	}
 

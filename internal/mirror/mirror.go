@@ -24,7 +24,6 @@ type Mirror struct {
 	Verbose       bool
 	DryRun        bool
 	Jobs          int
-	logger        *slog.Logger
 	dirCache      sync.Map
 }
 
@@ -38,13 +37,6 @@ func NewMirror(local, remote fs.ReadWriter, localPath, remotePath string, bidire
 		Verbose:       verbose,
 		DryRun:        dryRun,
 		Jobs:          jobs,
-		logger:        slog.Default(),
-	}
-}
-
-func (m *Mirror) logf(format string, args ...interface{}) {
-	if m.Verbose {
-		m.logger.Info(fmt.Sprintf(format, args...))
 	}
 }
 
@@ -77,6 +69,19 @@ func (m *Mirror) Sync(files []string) error {
 	expandedFiles, err := m.ExpandFiles(files)
 	if err != nil {
 		return fmt.Errorf("failed to expand files: %w", err)
+	}
+
+	for _, file := range expandedFiles {
+		if strings.HasPrefix(file, "@") {
+			continue
+		}
+		localPath := m.Local.Join(m.LocalPath, file)
+		if _, err := m.Local.Stat(localPath); err != nil {
+			if os.IsNotExist(err) {
+				return fmt.Errorf("source file does not exist: %s", localPath)
+			}
+			return fmt.Errorf("failed to stat source file %s: %w", localPath, err)
+		}
 	}
 
 	type deleteTask struct {
@@ -136,14 +141,14 @@ func (m *Mirror) Sync(files []string) error {
 			default:
 			}
 			if m.DryRun {
-				m.logf("Would remove %s", task.path)
+				slog.Info("Would remove", "path", task.path)
 				return nil
 			}
 			if err := m.Remote.Remove(task.path); err != nil {
-				m.logf("Failed to remove %s: %v", task.path, err)
+				slog.Error("Failed to remove", "path", task.path, "err", err)
 				return nil
 			}
-			m.logf("Removed %s", task.path)
+			slog.Info("Removed", "path", task.path)
 			return nil
 		})
 	}
@@ -256,19 +261,24 @@ func (m *Mirror) syncFile(srcPath, dstPath string) error {
 	dstInfo, err := dstFS.Stat(dstPathForStat)
 	if err != nil {
 		if !os.IsNotExist(err) {
-			m.logf("Failed to stat %s: %v", dstPathForStat, err)
+			slog.Error("Failed to stat", "path", dstPathForStat, "err", err)
 		}
 	}
 
-	if dstInfo != nil && !srcInfo.ModTime.After(dstInfo.ModTime) {
-		if m.Verbose {
-			m.logf("%s is not newer than %s, skipping", srcPath, dstPath)
+	slog.Debug("comparing times", "src", srcPathForStat, "srcTime", srcInfo.ModTime, "dst", dstPathForStat)
+
+	if dstInfo != nil {
+		slog.Debug("dst time", "dst", dstPathForStat, "dstTime", dstInfo.ModTime)
+		srcTime := srcInfo.ModTime.Truncate(time.Second)
+		dstTime := dstInfo.ModTime.Truncate(time.Second)
+		if !srcTime.After(dstTime) {
+			slog.Debug("not newer than destination, skipping", "src", srcPath, "dst", dstPath)
+			return nil
 		}
-		return nil
 	}
 
 	if m.DryRun {
-		m.logf("Would copy %s -> %s", srcPath, dstPath)
+		slog.Info("Would copy", "src", srcPath, "dst", dstPath)
 		return nil
 	}
 
@@ -276,7 +286,7 @@ func (m *Mirror) syncFile(srcPath, dstPath string) error {
 		return fmt.Errorf("failed to copy %s -> %s: %w", srcPath, dstPath, err)
 	}
 
-	m.logf("Copied %s -> %s", srcPath, dstPath)
+	slog.Info("Copied", "src", srcPath, "dst", dstPath)
 	return nil
 }
 

@@ -4,11 +4,25 @@ This is 1:1 replacement for my old tool from 1996 that I wrote in Perl which I h
 
 The idea is simple:
 
-filemirror <host> <files>
+```
+filemirror [options] <target> <files...>
+```
 
-It will copy local files to remote ones, if they are more recent.
+It will copy local files to remote ones (or local target), if they are more recent.
 
 Remote ones are listed if they are more recent than the local one, but are not copied back by default. (This diverges from the original.)
+
+## Target
+
+The target can be:
+- SSH target: `user@host`, `user@host:relativepath`, `user@host:/absolutepath`
+- Local directory: `relativepath`, `/absolutepath`
+
+## Options
+
+- `-b, --bidirectional`: Also copy remote files to local if remote is newer
+- `-v, --verbose`: Enable verbose logging
+- `-n, --dry-run`: Show what would be done without actually doing it
 
 ## Magic paths
 

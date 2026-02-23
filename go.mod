@@ -2,7 +2,10 @@ module github.com/fingon/go-filemirror
 
 go 1.25.0
 
-tool github.com/golangci/golangci-lint/v2/cmd/golangci-lint
+require (
+	github.com/alecthomas/kong v1.14.0
+	golang.org/x/crypto v0.48.0
+)
 
 require (
 	4d63.com/gocheckcompilerdirectives v1.3.0 // indirect
@@ -213,3 +216,5 @@ require (
 	mvdan.cc/gofumpt v0.9.2 // indirect
 	mvdan.cc/unparam v0.0.0-20251027182757-5beb8c8f8f15 // indirect
 )
+
+tool github.com/golangci/golangci-lint/v2/cmd/golangci-lint

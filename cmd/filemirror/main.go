@@ -12,6 +12,7 @@ import (
 	"github.com/fingon/go-filemirror/internal/mirror"
 	"github.com/fingon/go-filemirror/internal/target"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 )
 
 var CLI struct {
@@ -73,9 +74,17 @@ func run() error {
 func connectToHost(user, host string) (*ssh.Client, error) {
 	authMethods := []ssh.AuthMethod{}
 
-	authMethods = append(authMethods, ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
-		return loadDefaultKey()
-	}))
+	if agentAuth := authFromAgent(); agentAuth != nil {
+		authMethods = append(authMethods, agentAuth)
+	}
+
+	if keyAuth := authFromKeyFiles(); keyAuth != nil {
+		authMethods = append(authMethods, keyAuth)
+	}
+
+	if len(authMethods) == 0 {
+		return nil, fmt.Errorf("no authentication methods available")
+	}
 
 	config := &ssh.ClientConfig{
 		User:            user,
@@ -89,6 +98,38 @@ func connectToHost(user, host string) (*ssh.Client, error) {
 	}
 
 	return client, nil
+}
+
+func authFromAgent() ssh.AuthMethod {
+	socket := os.Getenv("SSH_AUTH_SOCK")
+	if socket == "" {
+		return nil
+	}
+
+	conn, err := net.Dial("unix", socket)
+	if err != nil {
+		return nil
+	}
+
+	sshAgent := agent.NewClient(conn)
+	signers, err := sshAgent.Signers()
+	if err != nil || len(signers) == 0 {
+		return nil
+	}
+
+	return ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
+		return signers, nil
+	})
+}
+
+func authFromKeyFiles() ssh.AuthMethod {
+	signers, err := loadDefaultKey()
+	if err != nil {
+		return nil
+	}
+	return ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
+		return signers, nil
+	})
 }
 
 func loadDefaultKey() ([]ssh.Signer, error) {

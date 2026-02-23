@@ -137,8 +137,13 @@ func (fs *LocalFS) CopyFrom(r io.Reader, path string, mtime time.Time) error {
 	return nil
 }
 
+func (fs *LocalFS) Close() error {
+	return nil
+}
+
 type ReadWriter interface {
 	FS
 	CopyTo(w io.Writer, path string) error
 	CopyFrom(r io.Reader, path string, mtime time.Time) error
+	Close() error
 }

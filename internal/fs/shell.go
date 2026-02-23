@@ -254,6 +254,11 @@ func (fs *ShellFS) CopyTo(w io.Writer, remotePath string) error {
 }
 
 func (fs *ShellFS) CopyFrom(r io.Reader, remotePath string, mtime time.Time) error {
+	dir := fs.Dir(remotePath)
+	if err := fs.MkdirAll(dir); err != nil {
+		return fmt.Errorf("failed to create directory %s: %w", dir, err)
+	}
+
 	stdin, err := fs.session.StdinPipe()
 	if err != nil {
 		return fmt.Errorf("failed to open stdin for %s: %w", remotePath, err)

@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/alecthomas/kong"
 	"github.com/fingon/go-filemirror/internal/fs"
@@ -21,6 +22,7 @@ var CLI struct {
 	Bidirectional bool     `short:"b" long:"bidirectional" help:"Also sync remote to local if remote is newer"`
 	Verbose       bool     `short:"v" long:"verbose" help:"Enable verbose logging"`
 	DryRun        bool     `short:"n" long:"dry-run" help:"Show what would be done without doing it"`
+	Jobs          int      `short:"j" long:"jobs" default:"0" help:"Number of parallel operations (default: number of CPU cores)"`
 }
 
 func main() {
@@ -44,8 +46,13 @@ func run() error {
 
 	localFS := fs.NewLocalFS()
 
+	jobs := CLI.Jobs
+	if jobs <= 0 {
+		jobs = runtime.NumCPU()
+	}
+
 	if tgt.Type == target.TargetTypeLocal {
-		m := mirror.NewMirror(localFS, localFS, tgt.Path, tgt.Path, CLI.Bidirectional, CLI.Verbose, CLI.DryRun)
+		m := mirror.NewMirror(localFS, localFS, tgt.Path, tgt.Path, CLI.Bidirectional, CLI.Verbose, CLI.DryRun, jobs)
 		return m.Sync(CLI.Files)
 	}
 
@@ -67,7 +74,7 @@ func run() error {
 		remotePath = "."
 	}
 
-	m := mirror.NewMirror(localFS, remoteFS, localPath, remotePath, CLI.Bidirectional, CLI.Verbose, CLI.DryRun)
+	m := mirror.NewMirror(localFS, remoteFS, localPath, remotePath, CLI.Bidirectional, CLI.Verbose, CLI.DryRun, jobs)
 	return m.Sync(CLI.Files)
 }
 

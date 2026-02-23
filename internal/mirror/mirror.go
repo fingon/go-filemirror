@@ -1,15 +1,18 @@
 package mirror
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fingon/go-filemirror/internal/fs"
+	"golang.org/x/sync/errgroup"
 )
 
 type Mirror struct {
@@ -20,10 +23,12 @@ type Mirror struct {
 	Bidirectional bool
 	Verbose       bool
 	DryRun        bool
+	Jobs          int
 	logger        *slog.Logger
+	dirCache      sync.Map
 }
 
-func NewMirror(local, remote fs.ReadWriter, localPath, remotePath string, bidirectional, verbose, dryRun bool) *Mirror {
+func NewMirror(local, remote fs.ReadWriter, localPath, remotePath string, bidirectional, verbose, dryRun bool, jobs int) *Mirror {
 	return &Mirror{
 		Local:         local,
 		Remote:        remote,
@@ -32,6 +37,7 @@ func NewMirror(local, remote fs.ReadWriter, localPath, remotePath string, bidire
 		Bidirectional: bidirectional,
 		Verbose:       verbose,
 		DryRun:        dryRun,
+		Jobs:          jobs,
 		logger:        slog.Default(),
 	}
 }
@@ -42,38 +48,146 @@ func (m *Mirror) logf(format string, args ...interface{}) {
 	}
 }
 
+func (m *Mirror) ensureParentDir(dstFS fs.ReadWriter, dstPath string) error {
+	dir := dstFS.Dir(dstPath)
+	if dir == "" || dir == "." || dir == dstPath {
+		return nil
+	}
+
+	var dirsToCreate []string
+	current := dir
+	for current != "" && current != "." && current != dstFS.Dir(current) {
+		if _, loaded := m.dirCache.LoadOrStore(current, true); loaded {
+			break
+		}
+		dirsToCreate = append([]string{current}, dirsToCreate...)
+		current = dstFS.Dir(current)
+	}
+
+	for _, d := range dirsToCreate {
+		if err := dstFS.MkdirAll(d); err != nil {
+			return fmt.Errorf("failed to create directory %s: %w", d, err)
+		}
+	}
+
+	return nil
+}
+
 func (m *Mirror) Sync(files []string) error {
 	expandedFiles, err := m.ExpandFiles(files)
 	if err != nil {
 		return fmt.Errorf("failed to expand files: %w", err)
 	}
 
+	type deleteTask struct {
+		path   string
+		isFile bool
+	}
+
+	type syncTask struct {
+		srcPath string
+		dstPath string
+		srcFS   fs.ReadWriter
+		dstFS   fs.ReadWriter
+	}
+
+	var deleteTasks []deleteTask
+	var forwardSyncTasks []syncTask
+	var reverseSyncTasks []syncTask
+
 	for _, file := range expandedFiles {
 		if strings.HasPrefix(file, "@") {
-			remotePath := m.Remote.Join(m.RemotePath, file[1:])
-			if m.DryRun {
-				m.logf("Would remove %s", remotePath)
-			} else {
-				if err := m.Remote.Remove(remotePath); err != nil {
-					m.logf("Failed to remove %s: %v", remotePath, err)
-				} else {
-					m.logf("Removed %s", remotePath)
-				}
-			}
+			deleteTasks = append(deleteTasks, deleteTask{
+				path:   m.Remote.Join(m.RemotePath, file[1:]),
+				isFile: true,
+			})
 			continue
 		}
 
 		localPath := m.Local.Join(m.LocalPath, file)
 		remotePath := m.Remote.Join(m.RemotePath, file)
 
-		if err := m.syncFile(localPath, remotePath); err != nil {
-			return err
-		}
+		forwardSyncTasks = append(forwardSyncTasks, syncTask{
+			srcPath: localPath,
+			dstPath: remotePath,
+			srcFS:   m.Local,
+			dstFS:   m.Remote,
+		})
 
 		if m.Bidirectional {
-			if err := m.syncFile(remotePath, localPath); err != nil {
+			reverseSyncTasks = append(reverseSyncTasks, syncTask{
+				srcPath: remotePath,
+				dstPath: localPath,
+				srcFS:   m.Remote,
+				dstFS:   m.Local,
+			})
+		}
+	}
+
+	eg, ctx := errgroup.WithContext(context.Background())
+	eg.SetLimit(m.Jobs)
+
+	for _, task := range deleteTasks {
+		task := task
+		eg.Go(func() error {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+			}
+			if m.DryRun {
+				m.logf("Would remove %s", task.path)
+				return nil
+			}
+			if err := m.Remote.Remove(task.path); err != nil {
+				m.logf("Failed to remove %s: %v", task.path, err)
+				return nil
+			}
+			m.logf("Removed %s", task.path)
+			return nil
+		})
+	}
+
+	for _, task := range forwardSyncTasks {
+		task := task
+		eg.Go(func() error {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+			}
+			if err := m.ensureParentDir(task.dstFS, task.dstPath); err != nil {
 				return err
 			}
+			return m.syncFile(task.srcPath, task.dstPath)
+		})
+	}
+
+	if err := eg.Wait(); err != nil {
+		return err
+	}
+
+	if m.Bidirectional && len(reverseSyncTasks) > 0 {
+		eg, ctx := errgroup.WithContext(context.Background())
+		eg.SetLimit(m.Jobs)
+
+		for _, task := range reverseSyncTasks {
+			task := task
+			eg.Go(func() error {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				default:
+				}
+				if err := m.ensureParentDir(task.dstFS, task.dstPath); err != nil {
+					return err
+				}
+				return m.syncFile(task.srcPath, task.dstPath)
+			})
+		}
+
+		if err := eg.Wait(); err != nil {
+			return err
 		}
 	}
 

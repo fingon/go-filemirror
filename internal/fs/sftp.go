@@ -1,6 +1,7 @@
 package fs
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -136,6 +137,11 @@ func (fs *SFTPFS) CopyTo(w io.Writer, remotePath string) error {
 }
 
 func (fs *SFTPFS) CopyFrom(r io.Reader, remotePath string, mtime time.Time) error {
+	dir := fs.Dir(remotePath)
+	if err := fs.MkdirAll(dir); err != nil {
+		return fmt.Errorf("failed to create directory %s: %w", dir, err)
+	}
+
 	f, err := fs.client.Create(remotePath)
 	if err != nil {
 		return err

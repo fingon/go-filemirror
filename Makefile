@@ -9,7 +9,7 @@
 #
 #
 
-lint: templates
+lint:
 	go tool golangci-lint run
 
 # Semi-convenience - can be used to bump tools

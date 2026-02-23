@@ -2,6 +2,7 @@ package target
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -61,6 +62,12 @@ func Parse(target string) (*Target, error) {
 	if colonIndex == -1 {
 		user := target[:atIndex]
 		host := target[atIndex+1:]
+		if user == "" {
+			user = os.Getenv("USER")
+			if user == "" {
+				return nil, fmt.Errorf("no user specified in %q and USER env not set", target)
+			}
+		}
 		return &Target{
 			Type:       TargetTypeSSH,
 			User:       user,

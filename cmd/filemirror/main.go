@@ -27,12 +27,15 @@ var CLI struct {
 
 func main() {
 	ctx := kong.Parse(&CLI)
-	switch err := ctx.Error; err {
-	case nil:
-	default:
+	if err := ctx.Error; err != nil {
 		slog.Error("error", "err", err)
 		os.Exit(1)
 	}
+
+	if CLI.Verbose {
+		slog.SetLogLoggerLevel(slog.LevelDebug)
+	}
+
 	if err := run(); err != nil {
 		slog.Error("error", "err", err)
 		os.Exit(1)
@@ -116,20 +119,28 @@ func connectToHost(user, host string) (*ssh.Client, error) {
 func authFromAgent() ssh.AuthMethod {
 	socket := os.Getenv("SSH_AUTH_SOCK")
 	if socket == "" {
+		slog.Debug("SSH_AUTH_SOCK not set")
 		return nil
 	}
 
 	conn, err := net.Dial("unix", socket)
 	if err != nil {
+		slog.Debug("failed to dial SSH agent", "err", err)
 		return nil
 	}
 
 	sshAgent := agent.NewClient(conn)
 	signers, err := sshAgent.Signers()
-	if err != nil || len(signers) == 0 {
+	if err != nil {
+		slog.Debug("failed to get signers from agent", "err", err)
+		return nil
+	}
+	if len(signers) == 0 {
+		slog.Debug("no signers available from agent")
 		return nil
 	}
 
+	slog.Debug("agent auth configured", "keyCount", len(signers))
 	return ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
 		return signers, nil
 	})
@@ -138,8 +149,10 @@ func authFromAgent() ssh.AuthMethod {
 func authFromKeyFiles() ssh.AuthMethod {
 	signers, err := loadDefaultKey()
 	if err != nil {
+		slog.Debug("key file auth not available", "err", err)
 		return nil
 	}
+	slog.Debug("key file auth configured", "keyCount", len(signers))
 	return ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
 		return signers, nil
 	})

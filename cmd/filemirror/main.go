@@ -26,7 +26,13 @@ var CLI struct {
 }
 
 func main() {
-	_ = kong.Parse(&CLI)
+	ctx := kong.Parse(&CLI)
+	switch err := ctx.Error; err {
+	case nil:
+	default:
+		slog.Error("error", "err", err)
+		os.Exit(1)
+	}
 	if err := run(); err != nil {
 		slog.Error("error", "err", err)
 		os.Exit(1)

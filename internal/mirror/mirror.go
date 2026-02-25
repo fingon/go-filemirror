@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -203,29 +204,84 @@ func (m *Mirror) ExpandFiles(files []string) ([]string, error) {
 	var result []string
 
 	for _, f := range files {
-		if strings.HasPrefix(f, "R:") {
-			pattern := f[2:]
-			re, err := regexp.Compile(pattern)
-			if err != nil {
-				return nil, fmt.Errorf("invalid regexp %q: %w", pattern, err)
-			}
+		prefix := ""
+		if strings.HasPrefix(f, "@") {
+			prefix = "@"
+			f = f[1:]
+		}
 
-			entries, err := m.Local.ReadDir(m.LocalPath)
-			if err != nil {
-				return nil, fmt.Errorf("failed to read local directory: %w", err)
-			}
+		base, pattern, ok := splitRegexpPath(f)
+		if !ok {
+			result = append(result, prefix+f)
+			continue
+		}
 
-			for _, e := range entries {
-				if re.MatchString(e.Name) {
-					result = append(result, e.Name)
-				}
-			}
-		} else {
-			result = append(result, f)
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			return nil, fmt.Errorf("invalid regexp %q: %w", pattern, err)
+		}
+
+		basePath := m.Local.Join(m.LocalPath, filepath.FromSlash(base))
+		info, err := m.Local.Stat(basePath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to stat local directory %s: %w", basePath, err)
+		}
+		if !info.IsDir {
+			return nil, fmt.Errorf("regexp base path is not a directory: %s", basePath)
+		}
+
+		if err := m.expandRegexpPath(basePath, basePath, re, prefix, &result); err != nil {
+			return nil, err
 		}
 	}
 
 	return result, nil
+}
+
+func splitRegexpPath(path string) (base, pattern string, ok bool) {
+	normalized := filepath.ToSlash(path)
+	parts := strings.Split(normalized, "/")
+	for i, part := range parts {
+		if strings.HasPrefix(part, "R:") {
+			base = strings.Join(parts[:i], "/")
+			pattern = strings.Join(parts[i:], "/")[2:]
+			return base, pattern, true
+		}
+	}
+	return "", "", false
+}
+
+func (m *Mirror) expandRegexpPath(baseRoot, dirPath string, re *regexp.Regexp, prefix string, result *[]string) error {
+	entries, err := m.Local.ReadDir(dirPath)
+	if err != nil {
+		return fmt.Errorf("failed to read local directory %s: %w", dirPath, err)
+	}
+
+	for _, entry := range entries {
+		entryPath := m.Local.Join(dirPath, entry.Name)
+
+		relFromBase, err := m.Local.Rel(baseRoot, entryPath)
+		if err != nil {
+			return fmt.Errorf("failed to get relative path for %s: %w", entryPath, err)
+		}
+		relMatch := filepath.ToSlash(relFromBase)
+
+		if re.MatchString(relMatch) {
+			relFromLocal, err := m.Local.Rel(m.LocalPath, entryPath)
+			if err != nil {
+				return fmt.Errorf("failed to get local-relative path for %s: %w", entryPath, err)
+			}
+			*result = append(*result, prefix+relFromLocal)
+		}
+
+		if entry.IsDir {
+			if err := m.expandRegexpPath(baseRoot, entryPath, re, prefix, result); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
 }
 
 func (m *Mirror) syncFile(srcPath, dstPath string) error {

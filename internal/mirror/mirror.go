@@ -141,6 +141,14 @@ func (m *Mirror) Sync(files []string) error {
 				return ctx.Err()
 			default:
 			}
+			if _, err := m.Remote.Stat(task.path); err != nil {
+				if os.IsNotExist(err) {
+					slog.Debug("Skip remove missing", "path", task.path)
+					return nil
+				}
+				slog.Error("Failed to stat", "path", task.path, "err", err)
+				return nil
+			}
 			if m.DryRun {
 				slog.Info("Would remove", "path", task.path)
 				return nil

@@ -47,6 +47,10 @@ func (fs *ShellFS) Stat(remotePath string) (*FileInfo, error) {
 	cmd := fmt.Sprintf("stat --printf='%%n %%s %%Y\\n' %s 2>/dev/null || stat -f='%%n %%s %%m' %s 2>/dev/null || ls -la %s", shellQuote(remotePath), shellQuote(remotePath), shellQuote(remotePath))
 	out, err := fs.session.CombinedOutput(cmd)
 	if err != nil {
+		outStr := strings.ToLower(string(out))
+		if strings.Contains(outStr, "no such file") || strings.Contains(outStr, "not found") || strings.Contains(outStr, "cannot stat") {
+			return nil, os.ErrNotExist
+		}
 		return nil, fmt.Errorf("failed to stat %s: %w", remotePath, err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")

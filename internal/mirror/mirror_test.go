@@ -15,9 +15,11 @@ import (
 )
 
 type fakeReadWriter struct {
-	missingPaths map[string]bool
-	statCalls    int
-	removeCalls  int
+	missingPaths   map[string]bool
+	defaultMtime   time.Time
+	statCalls      int
+	removeCalls    int
+	copyFromByPath map[string]int
 }
 
 func (f *fakeReadWriter) Stat(path string) (*fs.FileInfo, error) {
@@ -25,11 +27,15 @@ func (f *fakeReadWriter) Stat(path string) (*fs.FileInfo, error) {
 	if f.missingPaths != nil && f.missingPaths[path] {
 		return nil, os.ErrNotExist
 	}
-	return &fs.FileInfo{Name: filepath.Base(path)}, nil
+	modTime := f.defaultMtime
+	if modTime.IsZero() {
+		modTime = time.Unix(1, 0)
+	}
+	return &fs.FileInfo{Name: filepath.Base(path), ModTime: modTime}, nil
 }
 
 func (f *fakeReadWriter) Read(path string) ([]byte, error) {
-	return nil, nil
+	return []byte("data"), nil
 }
 
 func (f *fakeReadWriter) Write(path string, data []byte, mtime time.Time) error {
@@ -70,6 +76,11 @@ func (f *fakeReadWriter) CopyTo(w io.Writer, path string) error {
 }
 
 func (f *fakeReadWriter) CopyFrom(r io.Reader, path string, mtime time.Time) error {
+	if f.copyFromByPath == nil {
+		f.copyFromByPath = make(map[string]int)
+	}
+	_, _ = io.ReadAll(r)
+	f.copyFromByPath[path]++
 	return nil
 }
 
@@ -150,6 +161,70 @@ func TestSync_DryRunDeleteMissingRemoteTarget(t *testing.T) {
 	assert.NilError(t, err)
 	assert.Equal(t, remote.statCalls, 1)
 	assert.Equal(t, remote.removeCalls, 0)
+}
+
+func TestSync_DeduplicateTargetsAndDetectConflicts(t *testing.T) {
+	tests := []struct {
+		name              string
+		files             []string
+		expectedRemove    int
+		expectedCopyCount int
+		expectErr         bool
+	}{
+		{
+			name:              "deduplicate sync targets",
+			files:             []string{"foo/bar", "foo/bar"},
+			expectedRemove:    0,
+			expectedCopyCount: 1,
+		},
+		{
+			name:              "deduplicate delete targets",
+			files:             []string{"@foo/bar", "@foo/bar"},
+			expectedRemove:    1,
+			expectedCopyCount: 0,
+		},
+		{
+			name:              "conflict sync then delete",
+			files:             []string{"foo/bar", "@foo/bar"},
+			expectedRemove:    0,
+			expectedCopyCount: 0,
+			expectErr:         true,
+		},
+		{
+			name:              "conflict delete then sync",
+			files:             []string{"@foo/bar", "foo/bar"},
+			expectedRemove:    0,
+			expectedCopyCount: 0,
+			expectErr:         true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			remote := &fakeReadWriter{
+				defaultMtime: time.Unix(0, 0),
+			}
+			local := &fakeReadWriter{
+				defaultMtime: time.Unix(2, 0),
+			}
+
+			m := NewMirror(local, remote, "/local", "/remote", false, false, false, 1)
+			err := m.Sync(tt.files)
+
+			if tt.expectErr {
+				assert.Assert(t, err != nil, "expected error")
+				return
+			}
+
+			assert.NilError(t, err)
+			assert.Equal(t, remote.removeCalls, tt.expectedRemove)
+			totalCopyFrom := 0
+			for _, calls := range remote.copyFromByPath {
+				totalCopyFrom += calls
+			}
+			assert.Equal(t, totalCopyFrom, tt.expectedCopyCount)
+		})
+	}
 }
 
 func writeFile(t *testing.T, path string) {

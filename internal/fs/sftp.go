@@ -11,8 +11,71 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+type sftpFile interface {
+	io.Reader
+	io.Writer
+	io.Closer
+}
+
+type sftpClient interface {
+	Stat(path string) (os.FileInfo, error)
+	Open(path string) (sftpFile, error)
+	Create(path string) (sftpFile, error)
+	Chtimes(path string, atime, mtime time.Time) error
+	RemoveDirectory(path string) error
+	Remove(path string) error
+	ReadDir(path string) ([]os.FileInfo, error)
+	MkdirAll(path string) error
+	PosixRename(oldname, newname string) error
+	Close() error
+}
+
 type SFTPFS struct {
+	client sftpClient
+}
+
+type sftpClientAdapter struct {
 	client *sftp.Client
+}
+
+func (a *sftpClientAdapter) Stat(path string) (os.FileInfo, error) {
+	return a.client.Stat(path)
+}
+
+func (a *sftpClientAdapter) Open(path string) (sftpFile, error) {
+	return a.client.Open(path)
+}
+
+func (a *sftpClientAdapter) Create(path string) (sftpFile, error) {
+	return a.client.Create(path)
+}
+
+func (a *sftpClientAdapter) Chtimes(path string, atime, mtime time.Time) error {
+	return a.client.Chtimes(path, atime, mtime)
+}
+
+func (a *sftpClientAdapter) RemoveDirectory(path string) error {
+	return a.client.RemoveDirectory(path)
+}
+
+func (a *sftpClientAdapter) Remove(path string) error {
+	return a.client.Remove(path)
+}
+
+func (a *sftpClientAdapter) ReadDir(path string) ([]os.FileInfo, error) {
+	return a.client.ReadDir(path)
+}
+
+func (a *sftpClientAdapter) MkdirAll(path string) error {
+	return a.client.MkdirAll(path)
+}
+
+func (a *sftpClientAdapter) PosixRename(oldname, newname string) error {
+	return a.client.PosixRename(oldname, newname)
+}
+
+func (a *sftpClientAdapter) Close() error {
+	return a.client.Close()
 }
 
 func NewSFTPFS(sshClient *ssh.Client) (*SFTPFS, error) {
@@ -20,7 +83,11 @@ func NewSFTPFS(sshClient *ssh.Client) (*SFTPFS, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &SFTPFS{client: client}, nil
+	return &SFTPFS{client: &sftpClientAdapter{client: client}}, nil
+}
+
+func newSFTPFSWithClient(client sftpClient) *SFTPFS {
+	return &SFTPFS{client: client}
 }
 
 func (fs *SFTPFS) Stat(remotePath string) (*FileInfo, error) {
@@ -48,19 +115,40 @@ func (fs *SFTPFS) Read(remotePath string) ([]byte, error) {
 	return io.ReadAll(f)
 }
 
+func (fs *SFTPFS) tempPath(remotePath string) string {
+	return fs.Join(fs.Dir(remotePath), ".filemirror."+fs.Base(remotePath))
+}
+
 func (fs *SFTPFS) Write(remotePath string, data []byte, mtime time.Time) error {
-	f, err := fs.client.Create(remotePath)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = f.Close() }()
-
-	_, err = f.Write(data)
-	if err != nil {
-		return err
+	dir := fs.Dir(remotePath)
+	if err := fs.MkdirAll(dir); err != nil {
+		return fmt.Errorf("failed to create directory %s: %w", dir, err)
 	}
 
-	return fs.SetMtime(remotePath, mtime)
+	tmpPath := fs.tempPath(remotePath)
+
+	f, err := fs.client.Create(tmpPath)
+	if err != nil {
+		return fmt.Errorf("failed to create temp file %s: %w", tmpPath, err)
+	}
+	if _, err = f.Write(data); err != nil {
+		_ = f.Close()
+		_ = fs.client.Remove(tmpPath)
+		return fmt.Errorf("failed to write temp file %s: %w", tmpPath, err)
+	}
+	if err = f.Close(); err != nil {
+		_ = fs.client.Remove(tmpPath)
+		return fmt.Errorf("failed to close temp file %s: %w", tmpPath, err)
+	}
+	if err := fs.SetMtime(tmpPath, mtime); err != nil {
+		_ = fs.client.Remove(tmpPath)
+		return fmt.Errorf("failed to set mtime on temp file %s: %w", tmpPath, err)
+	}
+	if err := fs.client.PosixRename(tmpPath, remotePath); err != nil {
+		_ = fs.client.Remove(tmpPath)
+		return fmt.Errorf("failed to replace %s with temp file %s: %w", remotePath, tmpPath, err)
+	}
+	return nil
 }
 
 func (fs *SFTPFS) SetMtime(remotePath string, mtime time.Time) error {
@@ -142,18 +230,29 @@ func (fs *SFTPFS) CopyFrom(r io.Reader, remotePath string, mtime time.Time) erro
 		return fmt.Errorf("failed to create directory %s: %w", dir, err)
 	}
 
-	f, err := fs.client.Create(remotePath)
+	tmpPath := fs.tempPath(remotePath)
+	f, err := fs.client.Create(tmpPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to create temp file %s: %w", tmpPath, err)
 	}
-	defer func() { _ = f.Close() }()
-
-	_, err = io.Copy(f, r)
-	if err != nil {
-		return err
+	if _, err = io.Copy(f, r); err != nil {
+		_ = f.Close()
+		_ = fs.client.Remove(tmpPath)
+		return fmt.Errorf("failed to write temp file %s: %w", tmpPath, err)
 	}
-
-	return fs.SetMtime(remotePath, mtime)
+	if err = f.Close(); err != nil {
+		_ = fs.client.Remove(tmpPath)
+		return fmt.Errorf("failed to close temp file %s: %w", tmpPath, err)
+	}
+	if err := fs.SetMtime(tmpPath, mtime); err != nil {
+		_ = fs.client.Remove(tmpPath)
+		return fmt.Errorf("failed to set mtime on temp file %s: %w", tmpPath, err)
+	}
+	if err := fs.client.PosixRename(tmpPath, remotePath); err != nil {
+		_ = fs.client.Remove(tmpPath)
+		return fmt.Errorf("failed to replace %s with temp file %s: %w", remotePath, tmpPath, err)
+	}
+	return nil
 }
 
 func (fs *SFTPFS) Close() error {

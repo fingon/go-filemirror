@@ -131,25 +131,39 @@ func (fs *ShellFS) Read(remotePath string) ([]byte, error) {
 	return out, nil
 }
 
+func (fs *ShellFS) tempPath(remotePath string) string {
+	return fs.Join(fs.Dir(remotePath), ".filemirror."+fs.Base(remotePath))
+}
+
 func (fs *ShellFS) Write(remotePath string, data []byte, mtime time.Time) error {
-	cmd := fmt.Sprintf("cat > %s", shellQuote(remotePath))
+	dir := fs.Dir(remotePath)
+	if err := fs.MkdirAll(dir); err != nil {
+		return fmt.Errorf("failed to create directory %s: %w", dir, err)
+	}
+
+	tmpPath := fs.tempPath(remotePath)
+	cmd := fmt.Sprintf("cat > %s", shellQuote(tmpPath))
 	stdin, err := fs.session.StdinPipe()
 	if err != nil {
-		return fmt.Errorf("failed to open stdin for %s: %w", remotePath, err)
+		return fmt.Errorf("failed to open stdin for temp file %s: %w", tmpPath, err)
 	}
 	_, err = stdin.Write(data)
 	if err != nil {
 		_ = stdin.Close()
-		return fmt.Errorf("failed to write to %s: %w", remotePath, err)
+		return fmt.Errorf("failed to write temp file %s: %w", tmpPath, err)
 	}
 	_ = stdin.Close()
 	if err := fs.session.Wait(); err != nil {
-		return fmt.Errorf("failed to write %s: %w", remotePath, err)
+		return fmt.Errorf("failed to write temp file %s: %w", tmpPath, err)
 	}
 
 	_ = cmd
-	if err := fs.SetMtime(remotePath, mtime); err != nil {
-		return fmt.Errorf("failed to set mtime on %s: %w", remotePath, err)
+	if err := fs.SetMtime(tmpPath, mtime); err != nil {
+		return fmt.Errorf("failed to set mtime on temp file %s: %w", tmpPath, err)
+	}
+	replaceCmd := fmt.Sprintf("mv -f %s %s", shellQuote(tmpPath), shellQuote(remotePath))
+	if err := fs.session.Run(replaceCmd); err != nil {
+		return fmt.Errorf("failed to replace %s with temp file %s: %w", remotePath, tmpPath, err)
 	}
 
 	return nil
@@ -263,22 +277,27 @@ func (fs *ShellFS) CopyFrom(r io.Reader, remotePath string, mtime time.Time) err
 		return fmt.Errorf("failed to create directory %s: %w", dir, err)
 	}
 
+	tmpPath := fs.tempPath(remotePath)
 	stdin, err := fs.session.StdinPipe()
 	if err != nil {
-		return fmt.Errorf("failed to open stdin for %s: %w", remotePath, err)
+		return fmt.Errorf("failed to open stdin for temp file %s: %w", tmpPath, err)
 	}
 	_, err = io.Copy(stdin, r)
 	if err != nil {
 		_ = stdin.Close()
-		return fmt.Errorf("failed to write to %s: %w", remotePath, err)
+		return fmt.Errorf("failed to write temp file %s: %w", tmpPath, err)
 	}
 	_ = stdin.Close()
 	if err := fs.session.Wait(); err != nil {
-		return fmt.Errorf("failed to write %s: %w", remotePath, err)
+		return fmt.Errorf("failed to write temp file %s: %w", tmpPath, err)
 	}
 
-	if err := fs.SetMtime(remotePath, mtime); err != nil {
-		return fmt.Errorf("failed to set mtime on %s: %w", remotePath, err)
+	if err := fs.SetMtime(tmpPath, mtime); err != nil {
+		return fmt.Errorf("failed to set mtime on temp file %s: %w", tmpPath, err)
+	}
+	replaceCmd := fmt.Sprintf("mv -f %s %s", shellQuote(tmpPath), shellQuote(remotePath))
+	if err := fs.session.Run(replaceCmd); err != nil {
+		return fmt.Errorf("failed to replace %s with temp file %s: %w", remotePath, tmpPath, err)
 	}
 
 	return nil

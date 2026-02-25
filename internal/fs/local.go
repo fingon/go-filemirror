@@ -51,16 +51,33 @@ func (fs *LocalFS) Read(path string) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
-func (fs *LocalFS) Write(path string, data []byte, mtime time.Time) error {
+func (fs *LocalFS) tempPath(path string) string {
+	return fs.Join(fs.Dir(path), ".filemirror."+fs.Base(path))
+}
+
+func (fs *LocalFS) writeTempAndReplace(path string, data []byte, mtime time.Time) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("failed to create directory %s: %w", dir, err)
 	}
-	if err := os.WriteFile(path, data, 0644); err != nil {
-		return fmt.Errorf("failed to write file %s: %w", path, err)
+	tmpPath := fs.tempPath(path)
+	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+		return fmt.Errorf("failed to write temp file %s: %w", tmpPath, err)
 	}
-	if err := os.Chtimes(path, mtime, mtime); err != nil {
-		return fmt.Errorf("failed to set mtime on %s: %w", path, err)
+	if err := os.Chtimes(tmpPath, mtime, mtime); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("failed to set mtime on temp file %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("failed to replace %s with temp file %s: %w", path, tmpPath, err)
+	}
+	return nil
+}
+
+func (fs *LocalFS) Write(path string, data []byte, mtime time.Time) error {
+	if err := fs.writeTempAndReplace(path, data, mtime); err != nil {
+		return err
 	}
 	return nil
 }
@@ -124,15 +141,8 @@ func (fs *LocalFS) CopyFrom(r io.Reader, path string, mtime time.Time) error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("failed to create directory %s: %w", dir, err)
-	}
-	if err := os.WriteFile(path, data, 0644); err != nil {
-		return fmt.Errorf("failed to write file %s: %w", path, err)
-	}
-	if err := os.Chtimes(path, mtime, mtime); err != nil {
-		return fmt.Errorf("failed to set mtime on %s: %w", path, err)
+	if err := fs.writeTempAndReplace(path, data, mtime); err != nil {
+		return err
 	}
 	return nil
 }

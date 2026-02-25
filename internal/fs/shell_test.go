@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"path"
+	"strings"
 	"testing"
 	"time"
 
@@ -151,7 +153,9 @@ func TestShellFS_Write(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fake := NewFakeSession()
+			fake.SetResponse("mkdir", &FakeResponse{})
 			fake.SetResponse("touch", &FakeResponse{})
+			fake.SetResponse("mv", &FakeResponse{})
 
 			fs := NewShellFSWithSession(fake)
 			err := fs.Write(tt.path, tt.data, tt.mtime)
@@ -162,6 +166,11 @@ func TestShellFS_Write(t *testing.T) {
 			}
 
 			assert.NilError(t, err)
+			joined := strings.Join(fake.Commands, "\n")
+			tmpPath := path.Dir(tt.path) + "/.filemirror." + path.Base(tt.path)
+			assert.Assert(t, strings.Contains(joined, "touch -t"))
+			assert.Assert(t, strings.Contains(joined, "'"+tmpPath+"'"))
+			assert.Assert(t, strings.Contains(joined, "mv -f '"+tmpPath+"' '"+tt.path+"'"))
 		})
 	}
 }
@@ -316,7 +325,9 @@ func TestShellFS_CopyFrom(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fake := NewFakeSession()
+			fake.SetResponse("mkdir", &FakeResponse{})
 			fake.SetResponse("touch", &FakeResponse{})
+			fake.SetResponse("mv", &FakeResponse{})
 
 			fs := NewShellFSWithSession(fake)
 			reader := bytes.NewReader([]byte(tt.data))
@@ -328,6 +339,11 @@ func TestShellFS_CopyFrom(t *testing.T) {
 			}
 
 			assert.NilError(t, err)
+			joined := strings.Join(fake.Commands, "\n")
+			tmpPath := path.Dir(tt.path) + "/.filemirror." + path.Base(tt.path)
+			assert.Assert(t, strings.Contains(joined, "touch -t"))
+			assert.Assert(t, strings.Contains(joined, "'"+tmpPath+"'"))
+			assert.Assert(t, strings.Contains(joined, "mv -f '"+tmpPath+"' '"+tt.path+"'"))
 		})
 	}
 }

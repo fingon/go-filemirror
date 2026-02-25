@@ -28,6 +28,10 @@ type Mirror struct {
 	dirCache      sync.Map
 }
 
+func normalizeTargetKey(p string) string {
+	return filepath.ToSlash(filepath.Clean(p))
+}
+
 func NewMirror(local, remote fs.ReadWriter, localPath, remotePath string, bidirectional, verbose, dryRun bool, jobs int) *Mirror {
 	return &Mirror{
 		Local:         local,
@@ -72,22 +76,8 @@ func (m *Mirror) Sync(files []string) error {
 		return fmt.Errorf("failed to expand files: %w", err)
 	}
 
-	for _, file := range expandedFiles {
-		if strings.HasPrefix(file, "@") {
-			continue
-		}
-		localPath := m.Local.Join(m.LocalPath, file)
-		if _, err := m.Local.Stat(localPath); err != nil {
-			if os.IsNotExist(err) {
-				return fmt.Errorf("source file does not exist: %s", localPath)
-			}
-			return fmt.Errorf("failed to stat source file %s: %w", localPath, err)
-		}
-	}
-
 	type deleteTask struct {
-		path   string
-		isFile bool
+		path string
 	}
 
 	type syncTask struct {
@@ -100,18 +90,43 @@ func (m *Mirror) Sync(files []string) error {
 	var deleteTasks []deleteTask
 	var forwardSyncTasks []syncTask
 	var reverseSyncTasks []syncTask
+	syncSeen := make(map[string]struct{})
+	deleteSeen := make(map[string]struct{})
 
 	for _, file := range expandedFiles {
 		if strings.HasPrefix(file, "@") {
+			key := normalizeTargetKey(file[1:])
+			if _, ok := syncSeen[key]; ok {
+				return fmt.Errorf("conflicting operations for target %q: both sync and delete requested", key)
+			}
+			if _, ok := deleteSeen[key]; ok {
+				continue
+			}
+			deleteSeen[key] = struct{}{}
 			deleteTasks = append(deleteTasks, deleteTask{
-				path:   m.Remote.Join(m.RemotePath, file[1:]),
-				isFile: true,
+				path: m.Remote.Join(m.RemotePath, key),
 			})
 			continue
 		}
 
-		localPath := m.Local.Join(m.LocalPath, file)
-		remotePath := m.Remote.Join(m.RemotePath, file)
+		key := normalizeTargetKey(file)
+		if _, ok := deleteSeen[key]; ok {
+			return fmt.Errorf("conflicting operations for target %q: both sync and delete requested", key)
+		}
+		if _, ok := syncSeen[key]; ok {
+			continue
+		}
+		syncSeen[key] = struct{}{}
+
+		localPath := m.Local.Join(m.LocalPath, key)
+		if _, err := m.Local.Stat(localPath); err != nil {
+			if os.IsNotExist(err) {
+				return fmt.Errorf("source file does not exist: %s", localPath)
+			}
+			return fmt.Errorf("failed to stat source file %s: %w", localPath, err)
+		}
+
+		remotePath := m.Remote.Join(m.RemotePath, key)
 
 		forwardSyncTasks = append(forwardSyncTasks, syncTask{
 			srcPath: localPath,

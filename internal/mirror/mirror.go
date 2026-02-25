@@ -212,6 +212,28 @@ func (m *Mirror) ExpandFiles(files []string) ([]string, error) {
 
 		base, pattern, ok := splitRegexpPath(f)
 		if !ok {
+			if hasGlob(f) {
+				globPath := m.Local.Join(m.LocalPath, filepath.FromSlash(f))
+				matches, err := filepath.Glob(globPath)
+				if err != nil {
+					return nil, fmt.Errorf("invalid glob %q: %w", f, err)
+				}
+				if len(matches) == 0 {
+					if prefix == "" {
+						result = append(result, f)
+					}
+					continue
+				}
+				for _, match := range matches {
+					relFromLocal, err := m.Local.Rel(m.LocalPath, match)
+					if err != nil {
+						return nil, fmt.Errorf("failed to get local-relative path for %s: %w", match, err)
+					}
+					result = append(result, prefix+relFromLocal)
+				}
+				continue
+			}
+
 			result = append(result, prefix+f)
 			continue
 		}
@@ -236,6 +258,10 @@ func (m *Mirror) ExpandFiles(files []string) ([]string, error) {
 	}
 
 	return result, nil
+}
+
+func hasGlob(path string) bool {
+	return strings.ContainsAny(path, "*?[")
 }
 
 func splitRegexpPath(path string) (base, pattern string, ok bool) {

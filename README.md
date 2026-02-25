@@ -32,6 +32,8 @@ At some point I realized that shell globbing <files> did not scale that well, so
 
 - `R:` path element means that anything after it is regexp that should match whole subtree (e.g. `dir/R:[a-z]+` matches `dir/foobar` but not `dir/foo.bar`)
 
+- `*` globbing is supported in paths (e.g. `bar/*.foo` matches all `.foo` files under `bar/`)
+
 ## Why replace what (mostly) works?
 
 - Perl is not really available anymore everywhere, and the original filemirror.pl required filedates.pl on the remote side to get the timestamps of the files

@@ -417,7 +417,11 @@ func (m *Mirror) syncFile(srcPath, dstPath string) error {
 		return fmt.Errorf("failed to copy %s -> %s: %w", srcPath, dstPath, err)
 	}
 
-	slog.Info("Copied", "src", srcPath, "dst", dstPath)
+	copyMessage := "Copied to remote"
+	if srcIsRemote {
+		copyMessage = "Copied from remote"
+	}
+	slog.Info(copyMessage, "src", srcPath, "dst", dstPath)
 	return nil
 }
 

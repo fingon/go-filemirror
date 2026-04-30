@@ -1,11 +1,14 @@
 package mirror
 
 import (
+	"bytes"
 	"io"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,8 +20,11 @@ import (
 type fakeReadWriter struct {
 	missingPaths   map[string]bool
 	defaultMtime   time.Time
+	defaultSize    int64
+	sizeByPath     map[string]int64
 	statCalls      int
 	removeCalls    int
+	writeByPath    map[string]int
 	copyFromByPath map[string]int
 }
 
@@ -31,7 +37,13 @@ func (f *fakeReadWriter) Stat(path string) (*fs.FileInfo, error) {
 	if modTime.IsZero() {
 		modTime = time.Unix(1, 0)
 	}
-	return &fs.FileInfo{Name: filepath.Base(path), ModTime: modTime}, nil
+	sizeBytes := f.defaultSize
+	if f.sizeByPath != nil {
+		if configuredSizeBytes, ok := f.sizeByPath[path]; ok {
+			sizeBytes = configuredSizeBytes
+		}
+	}
+	return &fs.FileInfo{Name: filepath.Base(path), Size: sizeBytes, ModTime: modTime}, nil
 }
 
 func (f *fakeReadWriter) Read(path string) ([]byte, error) {
@@ -39,6 +51,10 @@ func (f *fakeReadWriter) Read(path string) ([]byte, error) {
 }
 
 func (f *fakeReadWriter) Write(path string, data []byte, mtime time.Time) error {
+	if f.writeByPath == nil {
+		f.writeByPath = make(map[string]int)
+	}
+	f.writeByPath[path]++
 	return nil
 }
 
@@ -88,12 +104,28 @@ func (f *fakeReadWriter) Close() error {
 	return nil
 }
 
+func newTestMirror(local, remote fs.ReadWriter, options Options) *Mirror {
+	return NewMirror(Config{
+		Local:      local,
+		Remote:     remote,
+		LocalPath:  "/local",
+		RemotePath: "/remote",
+		Options:    options,
+	})
+}
+
 func TestExpandFiles_RegexpSubdirMatch(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, ".zsh", "foo", "bar"))
 	writeFile(t, filepath.Join(root, ".zsh", "baz"))
 
-	m := NewMirror(fs.NewLocalFS(), fs.NewLocalFS(), root, root, false, false, false, 1)
+	m := NewMirror(Config{
+		Local:      fs.NewLocalFS(),
+		Remote:     fs.NewLocalFS(),
+		LocalPath:  root,
+		RemotePath: root,
+		Options:    Options{Jobs: 1},
+	})
 
 	files, err := m.ExpandFiles([]string{".zsh/R:^foo/bar$"})
 	assert.NilError(t, err)
@@ -107,7 +139,13 @@ func TestExpandFiles_RegexpRootOnlyMatch(t *testing.T) {
 	writeFile(t, filepath.Join(root, ".zsh", "foo", "bar"))
 	writeFile(t, filepath.Join(root, ".zsh", "abc_123"))
 
-	m := NewMirror(fs.NewLocalFS(), fs.NewLocalFS(), root, root, false, false, false, 1)
+	m := NewMirror(Config{
+		Local:      fs.NewLocalFS(),
+		Remote:     fs.NewLocalFS(),
+		LocalPath:  root,
+		RemotePath: root,
+		Options:    Options{Jobs: 1},
+	})
 
 	files, err := m.ExpandFiles([]string{".zsh/R:^[0-9a-z_]+$"})
 	assert.NilError(t, err)
@@ -122,7 +160,13 @@ func TestExpandFiles_Glob(t *testing.T) {
 	writeFile(t, filepath.Join(root, "bar", "b.foo"))
 	writeFile(t, filepath.Join(root, "bar", "c.txt"))
 
-	m := NewMirror(fs.NewLocalFS(), fs.NewLocalFS(), root, root, false, false, false, 1)
+	m := NewMirror(Config{
+		Local:      fs.NewLocalFS(),
+		Remote:     fs.NewLocalFS(),
+		LocalPath:  root,
+		RemotePath: root,
+		Options:    Options{Jobs: 1},
+	})
 
 	files, err := m.ExpandFiles([]string{"bar/*.foo"})
 	assert.NilError(t, err)
@@ -139,7 +183,7 @@ func TestSync_DeleteMissingRemoteTarget(t *testing.T) {
 	}
 	local := &fakeReadWriter{}
 
-	m := NewMirror(local, remote, "/local", "/remote", false, false, false, 1)
+	m := newTestMirror(local, remote, Options{Jobs: 1})
 
 	err := m.Sync([]string{"@foo/bar"})
 	assert.NilError(t, err)
@@ -155,7 +199,7 @@ func TestSync_DryRunDeleteMissingRemoteTarget(t *testing.T) {
 	}
 	local := &fakeReadWriter{}
 
-	m := NewMirror(local, remote, "/local", "/remote", false, false, true, 1)
+	m := newTestMirror(local, remote, Options{DryRun: true, Jobs: 1})
 
 	err := m.Sync([]string{"@foo/bar"})
 	assert.NilError(t, err)
@@ -208,7 +252,7 @@ func TestSync_DeduplicateTargetsAndDetectConflicts(t *testing.T) {
 				defaultMtime: time.Unix(2, 0),
 			}
 
-			m := NewMirror(local, remote, "/local", "/remote", false, false, false, 1)
+			m := newTestMirror(local, remote, Options{Jobs: 1})
 			err := m.Sync(tt.files)
 
 			if tt.expectErr {
@@ -225,6 +269,107 @@ func TestSync_DeduplicateTargetsAndDetectConflicts(t *testing.T) {
 			assert.Equal(t, totalCopyFrom, tt.expectedCopyCount)
 		})
 	}
+}
+
+func TestSync_WarnsAndSkipsNewerRemoteWithDifferentSize(t *testing.T) {
+	local := &fakeReadWriter{
+		defaultMtime: time.Unix(10, 0),
+		defaultSize:  10,
+	}
+	remote := &fakeReadWriter{
+		defaultMtime: time.Unix(20, 0),
+		defaultSize:  20,
+	}
+
+	var logOutput bytes.Buffer
+	defaultLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logOutput, &slog.HandlerOptions{
+		Level: slog.LevelWarn,
+	})))
+	defer slog.SetDefault(defaultLogger)
+
+	m := newTestMirror(local, remote, Options{Jobs: 1})
+
+	err := m.Sync([]string{"foo/bar"})
+	assert.NilError(t, err)
+	assert.Equal(t, totalCopyFrom(remote), 0)
+	assert.Assert(t, strings.Contains(logOutput.String(), remoteNewerWarning))
+}
+
+func TestSync_ForceOverwritesNewerRemoteWithDifferentSize(t *testing.T) {
+	local := &fakeReadWriter{
+		defaultMtime: time.Unix(10, 0),
+		defaultSize:  10,
+	}
+	remote := &fakeReadWriter{
+		defaultMtime: time.Unix(20, 0),
+		defaultSize:  20,
+	}
+
+	m := newTestMirror(local, remote, Options{Force: true, Jobs: 1})
+
+	err := m.Sync([]string{"foo/bar"})
+	assert.NilError(t, err)
+	assert.Equal(t, totalCopyFrom(remote), 1)
+}
+
+func TestSync_SkipsNewerRemoteWithSameSize(t *testing.T) {
+	local := &fakeReadWriter{
+		defaultMtime: time.Unix(10, 0),
+		defaultSize:  10,
+	}
+	remote := &fakeReadWriter{
+		defaultMtime: time.Unix(20, 0),
+		defaultSize:  10,
+	}
+
+	var logOutput bytes.Buffer
+	defaultLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logOutput, &slog.HandlerOptions{
+		Level: slog.LevelWarn,
+	})))
+	defer slog.SetDefault(defaultLogger)
+
+	m := newTestMirror(local, remote, Options{Jobs: 1})
+
+	err := m.Sync([]string{"foo/bar"})
+	assert.NilError(t, err)
+	assert.Equal(t, totalCopyFrom(remote), 0)
+	assert.Assert(t, !strings.Contains(logOutput.String(), remoteNewerWarning))
+}
+
+func TestSync_BidirectionalCopiesNewerRemoteToLocal(t *testing.T) {
+	local := &fakeReadWriter{
+		defaultMtime: time.Unix(10, 0),
+		defaultSize:  10,
+	}
+	remote := &fakeReadWriter{
+		defaultMtime: time.Unix(20, 0),
+		defaultSize:  20,
+	}
+
+	var logOutput bytes.Buffer
+	defaultLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logOutput, &slog.HandlerOptions{
+		Level: slog.LevelWarn,
+	})))
+	defer slog.SetDefault(defaultLogger)
+
+	m := newTestMirror(local, remote, Options{Bidirectional: true, Jobs: 1})
+
+	err := m.Sync([]string{"foo/bar"})
+	assert.NilError(t, err)
+	assert.Equal(t, totalCopyFrom(remote), 0)
+	assert.Equal(t, local.writeByPath["/local/foo/bar"], 1)
+	assert.Assert(t, !strings.Contains(logOutput.String(), remoteNewerWarning))
+}
+
+func totalCopyFrom(f *fakeReadWriter) int {
+	totalCopyFrom := 0
+	for _, calls := range f.copyFromByPath {
+		totalCopyFrom += calls
+	}
+	return totalCopyFrom
 }
 
 func writeFile(t *testing.T, path string) {

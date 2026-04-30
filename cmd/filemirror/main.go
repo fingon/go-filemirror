@@ -17,12 +17,9 @@ import (
 )
 
 var CLI struct {
-	Target        string   `arg:"" name:"target" help:"Target (user@host, user@host:path, or local path)"`
-	Files         []string `arg:"" name:"files" help:"Files to sync (supports @prefix for deletion, R: prefix for regexp)"`
-	Bidirectional bool     `short:"b" long:"bidirectional" help:"Also sync remote to local if remote is newer"`
-	Verbose       bool     `short:"v" long:"verbose" help:"Enable verbose logging"`
-	DryRun        bool     `short:"n" long:"dry-run" help:"Show what would be done without doing it"`
-	Jobs          int      `short:"j" long:"jobs" default:"0" help:"Number of parallel operations (default: number of CPU cores)"`
+	Target  string   `arg:"" name:"target" help:"Target (user@host, user@host:path, or local path)"`
+	Files   []string `arg:"" name:"files" help:"Files to sync (supports @prefix for deletion, R: prefix for regexp)"`
+	Options mirror.Options `embed:""`
 }
 
 func main() {
@@ -32,7 +29,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	if CLI.Verbose {
+	if CLI.Options.Verbose {
 		slog.SetLogLoggerLevel(slog.LevelDebug)
 	}
 
@@ -43,6 +40,10 @@ func main() {
 }
 
 func run() error {
+	if CLI.Options.Force && CLI.Options.Bidirectional {
+		return fmt.Errorf("--force cannot be used with --bidirectional")
+	}
+
 	tgt, err := target.Parse(CLI.Target)
 	if err != nil {
 		return fmt.Errorf("failed to parse target: %w", err)
@@ -55,13 +56,19 @@ func run() error {
 
 	localFS := fs.NewLocalFS()
 
-	jobs := CLI.Jobs
-	if jobs <= 0 {
-		jobs = runtime.NumCPU()
+	options := CLI.Options
+	if options.Jobs <= 0 {
+		options.Jobs = runtime.NumCPU()
 	}
 
 	if tgt.Type == target.TargetTypeLocal {
-		m := mirror.NewMirror(localFS, localFS, localPath, tgt.Path, CLI.Bidirectional, CLI.Verbose, CLI.DryRun, jobs)
+		m := mirror.NewMirror(mirror.Config{
+			Local:      localFS,
+			Remote:     localFS,
+			LocalPath:  localPath,
+			RemotePath: tgt.Path,
+			Options:    options,
+		})
 		return m.Sync(CLI.Files)
 	}
 
@@ -83,7 +90,13 @@ func run() error {
 		remotePath = "."
 	}
 
-	m := mirror.NewMirror(localFS, remoteFS, localPath, remotePath, CLI.Bidirectional, CLI.Verbose, CLI.DryRun, jobs)
+	m := mirror.NewMirror(mirror.Config{
+		Local:      localFS,
+		Remote:     remoteFS,
+		LocalPath:  localPath,
+		RemotePath: remotePath,
+		Options:    options,
+	})
 	return m.Sync(CLI.Files)
 }
 

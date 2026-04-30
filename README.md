@@ -21,6 +21,7 @@ The target can be:
 ## Options
 
 - `-b, --bidirectional`: Also copy remote files to local if remote is newer
+- `-f, --force`: In one-way mode, overwrite newer remote files that have a different size
 - `-v, --verbose`: Enable verbose logging
 - `-n, --dry-run`: Show what would be done without actually doing it
 
@@ -44,6 +45,6 @@ At some point I realized that shell globbing <files> did not scale that well, so
 
 ## Why not use <tool X/Y/Z>?
 
-I am planning to write actually something more interesting going forward. But this is temporary solution which fixes the two annoyances, being drop-in replacement. 
+I am planning to write actually something more interesting going forward. But this is temporary solution which fixes the two annoyances, being drop-in replacement.
 
 Knowing myself, this 'temporary solution' might be in use for years..

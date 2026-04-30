@@ -16,32 +16,44 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+const remoteNewerWarning = "Remote file is newer and has a different size; skipping"
+
 type Mirror struct {
-	Local         fs.ReadWriter
-	Remote        fs.ReadWriter
-	LocalPath     string
-	RemotePath    string
-	Bidirectional bool
-	Verbose       bool
-	DryRun        bool
-	Jobs          int
-	dirCache      sync.Map
+	Local      fs.ReadWriter
+	Remote     fs.ReadWriter
+	LocalPath  string
+	RemotePath string
+	Options
+	dirCache sync.Map
+}
+
+type Options struct {
+	Bidirectional bool `short:"b" long:"bidirectional" help:"Also sync remote to local if remote is newer"`
+	Force         bool `short:"f" long:"force" help:"Overwrite newer remote files with different sizes in one-way mode"`
+	Verbose       bool `short:"v" long:"verbose" help:"Enable verbose logging"`
+	DryRun        bool `short:"n" long:"dry-run" help:"Show what would be done without doing it"`
+	Jobs          int  `short:"j" long:"jobs" default:"0" help:"Number of parallel operations (default: number of CPU cores)"`
+}
+
+type Config struct {
+	Local      fs.ReadWriter
+	Remote     fs.ReadWriter
+	LocalPath  string
+	RemotePath string
+	Options    Options
 }
 
 func normalizeTargetKey(p string) string {
 	return filepath.ToSlash(filepath.Clean(p))
 }
 
-func NewMirror(local, remote fs.ReadWriter, localPath, remotePath string, bidirectional, verbose, dryRun bool, jobs int) *Mirror {
+func NewMirror(config Config) *Mirror {
 	return &Mirror{
-		Local:         local,
-		Remote:        remote,
-		LocalPath:     localPath,
-		RemotePath:    remotePath,
-		Bidirectional: bidirectional,
-		Verbose:       verbose,
-		DryRun:        dryRun,
-		Jobs:          jobs,
+		Local:      config.Local,
+		Remote:     config.Remote,
+		LocalPath:  config.LocalPath,
+		RemotePath: config.RemotePath,
+		Options:    config.Options,
 	}
 }
 
@@ -376,7 +388,21 @@ func (m *Mirror) syncFile(srcPath, dstPath string) error {
 		slog.Debug("dst time", "dst", dstPathForStat, "dstTime", dstInfo.ModTime)
 		srcTime := srcInfo.ModTime.Truncate(time.Second)
 		dstTime := dstInfo.ModTime.Truncate(time.Second)
-		if !srcTime.After(dstTime) {
+		hasOneWayRemoteChange := m.hasOneWayRemoteChange(srcIsRemote, srcInfo, dstInfo, srcTime, dstTime)
+		if hasOneWayRemoteChange {
+			if !m.Force {
+				slog.Warn(remoteNewerWarning,
+					"localPath", srcPathForStat,
+					"remotePath", dstPathForStat,
+					"localMtime", srcInfo.ModTime,
+					"remoteMtime", dstInfo.ModTime,
+					"localSizeBytes", srcInfo.Size,
+					"remoteSizeBytes", dstInfo.Size,
+				)
+				return nil
+			}
+		}
+		if !srcTime.After(dstTime) && !hasOneWayRemoteChange {
 			slog.Debug("not newer than destination, skipping", "src", srcPath, "dst", dstPath)
 			return nil
 		}
@@ -393,6 +419,13 @@ func (m *Mirror) syncFile(srcPath, dstPath string) error {
 
 	slog.Info("Copied", "src", srcPath, "dst", dstPath)
 	return nil
+}
+
+func (m *Mirror) hasOneWayRemoteChange(srcIsRemote bool, srcInfo, dstInfo *fs.FileInfo, srcTime, dstTime time.Time) bool {
+	return !srcIsRemote &&
+		!m.Bidirectional &&
+		dstTime.After(srcTime) &&
+		dstInfo.Size != srcInfo.Size
 }
 
 func (m *Mirror) syncDirectory(srcPath, dstPath string, srcIsRemote bool) error {

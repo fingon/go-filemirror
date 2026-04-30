@@ -29,4 +29,3 @@ dep-debian-13:
 	pipx install uv
 	pipx ensurepath
 	bash -c 'source ~/.bashrc && uv tool install prek'
-

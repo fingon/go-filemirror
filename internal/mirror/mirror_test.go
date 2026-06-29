@@ -18,14 +18,16 @@ import (
 )
 
 type fakeReadWriter struct {
-	missingPaths   map[string]bool
-	defaultMtime   time.Time
-	defaultSize    int64
-	sizeByPath     map[string]int64
-	statCalls      int
-	removeCalls    int
-	writeByPath    map[string]int
-	copyFromByPath map[string]int
+	missingPaths      map[string]bool
+	defaultMtime      time.Time
+	defaultSize       int64
+	sizeByPath        map[string]int64
+	dataByPath        map[string][]byte
+	statCalls         int
+	removeCalls       int
+	writeByPath       map[string]int
+	writtenDataByPath map[string][]byte
+	copyFromByPath    map[string]int
 }
 
 func (f *fakeReadWriter) Stat(path string) (*fs.FileInfo, error) {
@@ -47,6 +49,11 @@ func (f *fakeReadWriter) Stat(path string) (*fs.FileInfo, error) {
 }
 
 func (f *fakeReadWriter) Read(path string) ([]byte, error) {
+	if f.dataByPath != nil {
+		if data, ok := f.dataByPath[path]; ok {
+			return data, nil
+		}
+	}
 	return []byte("data"), nil
 }
 
@@ -54,7 +61,11 @@ func (f *fakeReadWriter) Write(path string, data []byte, mtime time.Time) error 
 	if f.writeByPath == nil {
 		f.writeByPath = make(map[string]int)
 	}
+	if f.writtenDataByPath == nil {
+		f.writtenDataByPath = make(map[string][]byte)
+	}
 	f.writeByPath[path]++
+	f.writtenDataByPath[path] = append([]byte(nil), data...)
 	return nil
 }
 
@@ -88,6 +99,12 @@ func (f *fakeReadWriter) Rel(base, target string) (string, error) {
 }
 
 func (f *fakeReadWriter) CopyTo(w io.Writer, path string) error {
+	if f.dataByPath != nil {
+		if data, ok := f.dataByPath[path]; ok {
+			_, err := w.Write(data)
+			return err
+		}
+	}
 	return nil
 }
 
@@ -104,6 +121,21 @@ func (f *fakeReadWriter) Close() error {
 	return nil
 }
 
+type fakeConflictHandler struct {
+	canPrompt bool
+	answer    bool
+	conflicts []RemoteConflict
+}
+
+func (h *fakeConflictHandler) CanPrompt() bool {
+	return h.canPrompt
+}
+
+func (h *fakeConflictHandler) ConfirmPropagation(conflict RemoteConflict) (bool, error) {
+	h.conflicts = append(h.conflicts, conflict)
+	return h.answer, nil
+}
+
 func newTestMirror(local, remote fs.ReadWriter, options Options) *Mirror {
 	return NewMirror(Config{
 		Local:      local,
@@ -111,6 +143,17 @@ func newTestMirror(local, remote fs.ReadWriter, options Options) *Mirror {
 		LocalPath:  "/local",
 		RemotePath: "/remote",
 		Options:    options,
+	})
+}
+
+func newTestMirrorWithConflictHandler(local, remote fs.ReadWriter, options Options, conflictHandler ConflictHandler) *Mirror {
+	return NewMirror(Config{
+		Local:           local,
+		Remote:          remote,
+		LocalPath:       "/local",
+		RemotePath:      "/remote",
+		Options:         options,
+		ConflictHandler: conflictHandler,
 	})
 }
 
@@ -271,7 +314,7 @@ func TestSync_DeduplicateTargetsAndDetectConflicts(t *testing.T) {
 	}
 }
 
-func TestSync_WarnsAndSkipsNewerRemoteWithDifferentSize(t *testing.T) {
+func TestSync_UnidirectionalSkipsNewerRemoteWithDifferentSize(t *testing.T) {
 	local := &fakeReadWriter{
 		defaultMtime: time.Unix(10, 0),
 		defaultSize:  10,
@@ -288,12 +331,97 @@ func TestSync_WarnsAndSkipsNewerRemoteWithDifferentSize(t *testing.T) {
 	})))
 	defer slog.SetDefault(defaultLogger)
 
-	m := newTestMirror(local, remote, Options{Jobs: 1})
+	handler := &fakeConflictHandler{canPrompt: true, answer: true}
+	m := newTestMirrorWithConflictHandler(local, remote, Options{Unidirectional: true, Jobs: 1}, handler)
 
 	err := m.Sync([]string{"foo/bar"})
 	assert.NilError(t, err)
 	assert.Equal(t, totalCopyFrom(remote), 0)
+	assert.Equal(t, len(handler.conflicts), 0)
 	assert.Assert(t, strings.Contains(logOutput.String(), remoteNewerWarning))
+}
+
+func TestSync_NonTerminalSkipsNewerRemoteWithDifferentSize(t *testing.T) {
+	local := &fakeReadWriter{
+		defaultMtime: time.Unix(10, 0),
+		defaultSize:  10,
+	}
+	remote := &fakeReadWriter{
+		defaultMtime: time.Unix(20, 0),
+		defaultSize:  20,
+	}
+
+	var logOutput bytes.Buffer
+	defaultLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logOutput, &slog.HandlerOptions{
+		Level: slog.LevelWarn,
+	})))
+	defer slog.SetDefault(defaultLogger)
+
+	handler := &fakeConflictHandler{canPrompt: false, answer: true}
+	m := newTestMirrorWithConflictHandler(local, remote, Options{Jobs: 1}, handler)
+
+	err := m.Sync([]string{"foo/bar"})
+	assert.NilError(t, err)
+	assert.Equal(t, totalCopyFrom(remote), 0)
+	assert.Equal(t, local.writeByPath["/local/foo/bar"], 0)
+	assert.Equal(t, len(handler.conflicts), 0)
+	assert.Assert(t, strings.Contains(logOutput.String(), remoteNewerWarning))
+}
+
+func TestSync_PromptsWithDiffAndPropagatesNewerRemoteToSource(t *testing.T) {
+	local := &fakeReadWriter{
+		defaultMtime: time.Unix(10, 0),
+		defaultSize:  4,
+		dataByPath: map[string][]byte{
+			"/local/foo/bar": []byte("one\nsame\n"),
+		},
+	}
+	remote := &fakeReadWriter{
+		defaultMtime: time.Unix(20, 0),
+		defaultSize:  6,
+		dataByPath: map[string][]byte{
+			"/remote/foo/bar": []byte("two\nsame\n"),
+		},
+	}
+
+	handler := &fakeConflictHandler{canPrompt: true, answer: true}
+	m := newTestMirrorWithConflictHandler(local, remote, Options{Jobs: 1}, handler)
+
+	err := m.Sync([]string{"foo/bar"})
+	assert.NilError(t, err)
+	assert.Equal(t, totalCopyFrom(remote), 0)
+	assert.Equal(t, local.writeByPath["/local/foo/bar"], 1)
+	assert.DeepEqual(t, local.writtenDataByPath["/local/foo/bar"], []byte("two\nsame\n"))
+	assert.Equal(t, len(handler.conflicts), 1)
+	assert.Assert(t, strings.Contains(handler.conflicts[0].Diff, "--- /local/foo/bar\n+++ /remote/foo/bar\n"))
+	assert.Assert(t, strings.Contains(handler.conflicts[0].Diff, "-one\n+two\n same\n"))
+}
+
+func TestSync_PromptDeclineSkipsNewerRemoteWithDifferentSize(t *testing.T) {
+	local := &fakeReadWriter{
+		defaultMtime: time.Unix(10, 0),
+		defaultSize:  10,
+		dataByPath: map[string][]byte{
+			"/local/foo/bar": []byte("local\n"),
+		},
+	}
+	remote := &fakeReadWriter{
+		defaultMtime: time.Unix(20, 0),
+		defaultSize:  20,
+		dataByPath: map[string][]byte{
+			"/remote/foo/bar": []byte("remote\n"),
+		},
+	}
+
+	handler := &fakeConflictHandler{canPrompt: true, answer: false}
+	m := newTestMirrorWithConflictHandler(local, remote, Options{Jobs: 1}, handler)
+
+	err := m.Sync([]string{"foo/bar"})
+	assert.NilError(t, err)
+	assert.Equal(t, totalCopyFrom(remote), 0)
+	assert.Equal(t, local.writeByPath["/local/foo/bar"], 0)
+	assert.Equal(t, len(handler.conflicts), 1)
 }
 
 func TestSync_ForceOverwritesNewerRemoteWithDifferentSize(t *testing.T) {
@@ -306,11 +434,13 @@ func TestSync_ForceOverwritesNewerRemoteWithDifferentSize(t *testing.T) {
 		defaultSize:  20,
 	}
 
-	m := newTestMirror(local, remote, Options{Force: true, Jobs: 1})
+	handler := &fakeConflictHandler{canPrompt: true, answer: false}
+	m := newTestMirrorWithConflictHandler(local, remote, Options{Force: true, Jobs: 1}, handler)
 
 	err := m.Sync([]string{"foo/bar"})
 	assert.NilError(t, err)
 	assert.Equal(t, totalCopyFrom(remote), 1)
+	assert.Equal(t, len(handler.conflicts), 0)
 }
 
 func TestSync_SkipsNewerRemoteWithSameSize(t *testing.T) {
@@ -355,12 +485,14 @@ func TestSync_BidirectionalCopiesNewerRemoteToLocal(t *testing.T) {
 	})))
 	defer slog.SetDefault(defaultLogger)
 
-	m := newTestMirror(local, remote, Options{Bidirectional: true, Jobs: 1})
+	handler := &fakeConflictHandler{canPrompt: true, answer: false}
+	m := newTestMirrorWithConflictHandler(local, remote, Options{Bidirectional: true, Jobs: 1}, handler)
 
 	err := m.Sync([]string{"foo/bar"})
 	assert.NilError(t, err)
 	assert.Equal(t, totalCopyFrom(remote), 0)
 	assert.Equal(t, local.writeByPath["/local/foo/bar"], 1)
+	assert.Equal(t, len(handler.conflicts), 0)
 	assert.Assert(t, !strings.Contains(logOutput.String(), remoteNewerWarning))
 }
 

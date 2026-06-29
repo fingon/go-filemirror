@@ -13,34 +13,58 @@ import (
 	"time"
 
 	"github.com/fingon/go-filemirror/internal/fs"
+	gotextdiff "github.com/hexops/gotextdiff"
+	"github.com/hexops/gotextdiff/myers"
+	"github.com/hexops/gotextdiff/span"
 	"golang.org/x/sync/errgroup"
 )
 
-const remoteNewerWarning = "Remote file is newer and has a different size; skipping"
+const (
+	remoteNewerWarning = "Remote file is newer and has a different size; skipping"
+)
 
 type Mirror struct {
-	Local      fs.ReadWriter
-	Remote     fs.ReadWriter
-	LocalPath  string
-	RemotePath string
+	Local           fs.ReadWriter
+	Remote          fs.ReadWriter
+	LocalPath       string
+	RemotePath      string
+	ConflictHandler ConflictHandler
 	Options
 	dirCache sync.Map
+	promptMu sync.Mutex
 }
 
 type Options struct {
 	Bidirectional bool `short:"b" long:"bidirectional" help:"Also sync remote to local if remote is newer"`
 	Force         bool `short:"f" long:"force" help:"Overwrite newer remote files with different sizes in one-way mode"`
+	Unidirectional bool `long:"unidirectional" help:"Skip newer remote files with different sizes without prompting"`
 	Verbose       bool `short:"v" long:"verbose" help:"Enable verbose logging"`
 	DryRun        bool `short:"n" long:"dry-run" help:"Show what would be done without doing it"`
 	Jobs          int  `short:"j" long:"jobs" default:"0" help:"Number of parallel operations (default: number of CPU cores)"`
 }
 
 type Config struct {
-	Local      fs.ReadWriter
-	Remote     fs.ReadWriter
-	LocalPath  string
-	RemotePath string
-	Options    Options
+	Local           fs.ReadWriter
+	Remote          fs.ReadWriter
+	LocalPath       string
+	RemotePath      string
+	Options         Options
+	ConflictHandler ConflictHandler
+}
+
+type RemoteConflict struct {
+	SrcPath      string
+	DstPath      string
+	SrcModTime   time.Time
+	DstModTime   time.Time
+	SrcSizeBytes int64
+	DstSizeBytes int64
+	Diff         string
+}
+
+type ConflictHandler interface {
+	CanPrompt() bool
+	ConfirmPropagation(conflict RemoteConflict) (bool, error)
 }
 
 func normalizeTargetKey(p string) string {
@@ -49,11 +73,12 @@ func normalizeTargetKey(p string) string {
 
 func NewMirror(config Config) *Mirror {
 	return &Mirror{
-		Local:      config.Local,
-		Remote:     config.Remote,
-		LocalPath:  config.LocalPath,
-		RemotePath: config.RemotePath,
-		Options:    config.Options,
+		Local:           config.Local,
+		Remote:          config.Remote,
+		LocalPath:       config.LocalPath,
+		RemotePath:      config.RemotePath,
+		Options:         config.Options,
+		ConflictHandler: config.ConflictHandler,
 	}
 }
 
@@ -391,14 +416,20 @@ func (m *Mirror) syncFile(srcPath, dstPath string) error {
 		hasOneWayRemoteChange := m.hasOneWayRemoteChange(srcIsRemote, srcInfo, dstInfo, srcTime, dstTime)
 		if hasOneWayRemoteChange {
 			if !m.Force {
-				slog.Warn(remoteNewerWarning,
-					"localPath", srcPathForStat,
-					"remotePath", dstPathForStat,
-					"localMtime", srcInfo.ModTime,
-					"remoteMtime", dstInfo.ModTime,
-					"localSizeBytes", srcInfo.Size,
-					"remoteSizeBytes", dstInfo.Size,
-				)
+				propagateToSrc, err := m.confirmRemotePropagation(srcFS, dstFS, srcPathForStat, dstPathForStat, srcInfo, dstInfo)
+				if err != nil {
+					return err
+				}
+				if propagateToSrc {
+					if m.DryRun {
+						slog.Info("Would copy from remote", "src", dstPath, "dst", srcPath)
+						return nil
+					}
+					if err := m.copyFile(dstFS, srcFS, dstPath, srcPath, dstInfo.ModTime); err != nil {
+						return fmt.Errorf("failed to copy %s -> %s: %w", dstPath, srcPath, err)
+					}
+					slog.Info("Copied from remote", "src", dstPath, "dst", srcPath)
+				}
 				return nil
 			}
 		}
@@ -430,6 +461,68 @@ func (m *Mirror) hasOneWayRemoteChange(srcIsRemote bool, srcInfo, dstInfo *fs.Fi
 		!m.Bidirectional &&
 		dstTime.After(srcTime) &&
 		dstInfo.Size != srcInfo.Size
+}
+
+func (m *Mirror) confirmRemotePropagation(srcFS, dstFS fs.ReadWriter, srcPath, dstPath string, srcInfo, dstInfo *fs.FileInfo) (bool, error) {
+	if m.Unidirectional {
+		m.logRemoteNewerWarning(srcPath, dstPath, srcInfo, dstInfo)
+		return false, nil
+	}
+
+	handler := m.ConflictHandler
+	if handler == nil {
+		handler = NewTerminalConflictHandler(os.Stdin, os.Stderr)
+	}
+	if !handler.CanPrompt() {
+		m.logRemoteNewerWarning(srcPath, dstPath, srcInfo, dstInfo)
+		return false, nil
+	}
+
+	m.promptMu.Lock()
+	defer m.promptMu.Unlock()
+
+	diff, err := m.diffFiles(srcFS, dstFS, srcPath, dstPath)
+	if err != nil {
+		return false, err
+	}
+
+	return handler.ConfirmPropagation(RemoteConflict{
+		SrcPath:      srcPath,
+		DstPath:      dstPath,
+		SrcModTime:   srcInfo.ModTime,
+		DstModTime:   dstInfo.ModTime,
+		SrcSizeBytes: srcInfo.Size,
+		DstSizeBytes: dstInfo.Size,
+		Diff:         diff,
+	})
+}
+
+func (m *Mirror) logRemoteNewerWarning(srcPath, dstPath string, srcInfo, dstInfo *fs.FileInfo) {
+	slog.Warn(remoteNewerWarning,
+		"localPath", srcPath,
+		"remotePath", dstPath,
+		"localMtime", srcInfo.ModTime,
+		"remoteMtime", dstInfo.ModTime,
+		"localSizeBytes", srcInfo.Size,
+		"remoteSizeBytes", dstInfo.Size,
+	)
+}
+
+func (m *Mirror) diffFiles(srcFS, dstFS fs.ReadWriter, srcPath, dstPath string) (string, error) {
+	srcData, err := srcFS.Read(srcPath)
+	if err != nil {
+		return "", fmt.Errorf("failed to read source file %s for diff: %w", srcPath, err)
+	}
+
+	dstData, err := dstFS.Read(dstPath)
+	if err != nil {
+		return "", fmt.Errorf("failed to read destination file %s for diff: %w", dstPath, err)
+	}
+
+	srcContent := string(srcData)
+	dstContent := string(dstData)
+	edits := myers.ComputeEdits(span.URIFromPath(srcPath), srcContent, dstContent)
+	return fmt.Sprint(gotextdiff.ToUnified(srcPath, dstPath, srcContent, edits)), nil
 }
 
 func (m *Mirror) syncDirectory(srcPath, dstPath string, srcIsRemote bool) error {

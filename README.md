@@ -22,6 +22,7 @@ The target can be:
 
 - `-b, --bidirectional`: Also copy remote files to local if remote is newer
 - `-f, --force`: In one-way mode, overwrite newer remote files that have a different size
+- `--unidirectional`: In one-way mode, skip newer remote files with different sizes without prompting
 - `-v, --verbose`: Enable verbose logging
 - `-n, --dry-run`: Show what would be done without actually doing it
 

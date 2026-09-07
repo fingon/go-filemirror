@@ -57,7 +57,7 @@ func (f *fakeReadWriter) Read(path string) ([]byte, error) {
 	return []byte("data"), nil
 }
 
-func (f *fakeReadWriter) Write(path string, data []byte, mtime time.Time) error {
+func (f *fakeReadWriter) Write(path string, data []byte, mtime time.Time, mode os.FileMode) error {
 	if f.writeByPath == nil {
 		f.writeByPath = make(map[string]int)
 	}
@@ -108,7 +108,7 @@ func (f *fakeReadWriter) CopyTo(w io.Writer, path string) error {
 	return nil
 }
 
-func (f *fakeReadWriter) CopyFrom(r io.Reader, path string, mtime time.Time) error {
+func (f *fakeReadWriter) CopyFrom(r io.Reader, path string, mtime time.Time, mode os.FileMode) error {
 	if f.copyFromByPath == nil {
 		f.copyFromByPath = make(map[string]int)
 	}
@@ -508,4 +508,61 @@ func writeFile(t *testing.T, path string) {
 	t.Helper()
 	assert.NilError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 	assert.NilError(t, os.WriteFile(path, []byte("x"), 0o644))
+}
+
+func TestSync_CopyPermissions(t *testing.T) {
+	const (
+		filename                  = "file"
+		localMode     os.FileMode = 0o751
+		remoteMode    os.FileMode = 0o666
+		localContent              = "local"
+		remoteContent             = "remote"
+	)
+	for _, tt := range []struct {
+		name                                         string
+		remoteTimeSec                                int64
+		missing, bidirectional, dryRun, acceptRemote bool
+		wantLocal, wantRemote                        string
+		wantRemoteMode                               os.FileMode
+	}{
+		{name: "new", missing: true, wantLocal: localContent, wantRemote: localContent, wantRemoteMode: localMode},
+		{name: "updated", remoteTimeSec: 1, wantLocal: localContent, wantRemote: localContent, wantRemoteMode: localMode},
+		{name: "equal timestamps", remoteTimeSec: 2, wantLocal: localContent, wantRemote: remoteContent, wantRemoteMode: remoteMode},
+		{name: "remote newer skipped", remoteTimeSec: 3, wantLocal: localContent, wantRemote: remoteContent, wantRemoteMode: remoteMode},
+		{name: "bidirectional", remoteTimeSec: 3, bidirectional: true, wantLocal: remoteContent, wantRemote: remoteContent, wantRemoteMode: remoteMode},
+		{name: "accepted remote", remoteTimeSec: 3, acceptRemote: true, wantLocal: remoteContent, wantRemote: remoteContent, wantRemoteMode: remoteMode},
+		{name: "dry run", remoteTimeSec: 1, dryRun: true, wantLocal: localContent, wantRemote: remoteContent, wantRemoteMode: remoteMode},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			localDir, remoteDir := t.TempDir(), t.TempDir()
+			localPath, remotePath := filepath.Join(localDir, filename), filepath.Join(remoteDir, filename)
+			assert.NilError(t, os.WriteFile(localPath, []byte(localContent), localMode))
+			assert.NilError(t, os.Chmod(localPath, localMode))
+			assert.NilError(t, os.Chtimes(localPath, time.Unix(2, 0), time.Unix(2, 0)))
+			if !tt.missing {
+				assert.NilError(t, os.WriteFile(remotePath, []byte(remoteContent), remoteMode))
+				assert.NilError(t, os.Chmod(remotePath, remoteMode))
+				assert.NilError(t, os.Chtimes(remotePath, time.Unix(tt.remoteTimeSec, 0), time.Unix(tt.remoteTimeSec, 0)))
+			}
+			m := NewMirror(Config{
+				Local: fs.NewLocalFS(), Remote: fs.NewLocalFS(), LocalPath: localDir, RemotePath: remoteDir,
+				Options:         Options{Jobs: 1, Bidirectional: tt.bidirectional, DryRun: tt.dryRun, Unidirectional: !tt.acceptRemote},
+				ConflictHandler: &fakeConflictHandler{canPrompt: true, answer: tt.acceptRemote},
+			})
+			assert.NilError(t, m.Sync([]string{filename}))
+			for _, check := range []struct {
+				path, content string
+				mode          os.FileMode
+			}{
+				{localPath, tt.wantLocal, localMode}, {remotePath, tt.wantRemote, tt.wantRemoteMode},
+			} {
+				data, err := os.ReadFile(check.path)
+				assert.NilError(t, err)
+				assert.Equal(t, string(data), check.content)
+				info, err := os.Stat(check.path)
+				assert.NilError(t, err)
+				assert.Equal(t, info.Mode().Perm(), check.mode)
+			}
+		})
+	}
 }

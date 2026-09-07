@@ -2,8 +2,10 @@ package fs
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"strings"
 	"testing"
@@ -27,10 +29,11 @@ func TestShellFS_Stat(t *testing.T) {
 			path:     "/path/to/file.txt",
 			testResp: &FakeResponse{Output: []byte("")},
 			statResp: &FakeResponse{
-				Output: []byte("file.txt 100 1234567890\n"),
+				Output: []byte("644 100 1234567890\n"),
 			},
 			want: &FileInfo{
 				Name:    "file.txt",
+				Mode:    0o644,
 				Size:    100,
 				ModTime: time.Unix(1234567890, 0),
 				IsDir:   false,
@@ -41,10 +44,11 @@ func TestShellFS_Stat(t *testing.T) {
 			path:     "/path/to/dir",
 			testResp: &FakeResponse{Output: []byte("isdir")},
 			statResp: &FakeResponse{
-				Output: []byte("dir 4096 1234567890\n"),
+				Output: []byte("755 4096 1234567890\n"),
 			},
 			want: &FileInfo{
 				Name:    "dir",
+				Mode:    0o755,
 				Size:    4096,
 				ModTime: time.Unix(1234567890, 0),
 				IsDir:   true,
@@ -158,7 +162,7 @@ func TestShellFS_Write(t *testing.T) {
 			fake.SetResponse("mv", &FakeResponse{})
 
 			fs := NewShellFSWithSession(fake)
-			err := fs.Write(tt.path, tt.data, tt.mtime)
+			err := fs.Write(tt.path, tt.data, tt.mtime, 0o755)
 
 			if tt.wantErr {
 				assert.Error(t, err, "expected error")
@@ -229,8 +233,8 @@ func TestShellFS_ReadDir(t *testing.T) {
 				Output: []byte("total 12\ndrwxr-xr-x  2 user group 4096 1234567890 .\ndrwxr-xr-x  2 user group 4096 1234567890 ..\n-rw-r--r--  1 user group   100 1234567890 file1.txt\n-rw-r--r--  1 user group   200 1234567891 file2.txt\n"),
 			},
 			want: []*FileInfo{
-				{Name: "file1.txt", Size: 100, ModTime: time.Unix(1234567890, 0), IsDir: false},
-				{Name: "file2.txt", Size: 200, ModTime: time.Unix(1234567891, 0), IsDir: false},
+				{Name: "file1.txt", Mode: 0o644, Size: 100, ModTime: time.Unix(1234567890, 0), IsDir: false},
+				{Name: "file2.txt", Mode: 0o644, Size: 200, ModTime: time.Unix(1234567891, 0), IsDir: false},
 			},
 		},
 		{
@@ -262,6 +266,7 @@ func TestShellFS_ReadDir(t *testing.T) {
 				return
 			}
 			for i := range got {
+				assert.Equal(t, tt.want[i].Mode, got[i].Mode, "mode mismatch")
 				assert.Equal(t, tt.want[i].Name, got[i].Name, "name mismatch")
 				assert.Equal(t, tt.want[i].Size, got[i].Size, "size mismatch")
 				assert.Equal(t, tt.want[i].IsDir, got[i].IsDir, "isdir mismatch")
@@ -331,7 +336,7 @@ func TestShellFS_CopyFrom(t *testing.T) {
 
 			fs := NewShellFSWithSession(fake)
 			reader := bytes.NewReader([]byte(tt.data))
-			err := fs.CopyFrom(reader, tt.path, tt.mtime)
+			err := fs.CopyFrom(reader, tt.path, tt.mtime, 0o755)
 
 			if tt.wantErr {
 				assert.Error(t, err, "expected error")
@@ -436,3 +441,75 @@ func TestShellFS_Close(t *testing.T) {
 }
 
 var _ io.Closer = (*ShellFS)(nil)
+
+func TestShellFS_Permissions(t *testing.T) {
+	const target = "/file"
+	const temp = "/.filemirror.file"
+	permissionErr := fmt.Errorf("chmod denied")
+	for _, streaming := range []bool{false, true} {
+		for _, fail := range []bool{false, true} {
+			t.Run(fmt.Sprintf("streaming=%t/fail=%t", streaming, fail), func(t *testing.T) {
+				session := NewFakeSession()
+				if fail {
+					session.SetResponse("chmod", &FakeResponse{Err: permissionErr})
+				}
+				fs := NewShellFSWithSession(session)
+				var err error
+				if streaming {
+					err = fs.CopyFrom(strings.NewReader("data"), target, time.Now(), 0o767)
+				} else {
+					err = fs.Write(target, []byte("data"), time.Now(), 0o767)
+				}
+				if fail {
+					assert.Assert(t, errors.Is(err, permissionErr))
+				} else {
+					assert.NilError(t, err)
+				}
+				commands := strings.Join(session.Commands, "\n")
+				chmod := "chmod 767 '" + temp + "'"
+				rename := "mv -f '" + temp + "' '" + target + "'"
+				assert.Assert(t, strings.Contains(commands, chmod))
+				if fail {
+					assert.Assert(t, !strings.Contains(commands, rename))
+					assert.Assert(t, strings.Contains(commands, "rm -f '"+temp+"'"))
+				} else {
+					assert.Assert(t, strings.Index(commands, chmod) < strings.Index(commands, rename))
+				}
+			})
+		}
+	}
+}
+
+func TestParsePermissions(t *testing.T) {
+	for _, tt := range []struct {
+		value   string
+		mode    os.FileMode
+		invalid bool
+	}{
+		{"-rwxr-xr-x", 0o755, false},
+		{"-rw-rw-rw-", 0o666, false},
+		{"-r--------", 0o400, false},
+		{"----------", 0, false},
+		{"-rwsr-Sr-t", 0o745, false},
+		{"bad", 0, true},
+		{"-rwx?wxrwx", 0, true},
+	} {
+		t.Run(tt.value, func(t *testing.T) {
+			mode, err := parsePermissions(tt.value)
+			if tt.invalid {
+				assert.Assert(t, err != nil)
+				return
+			}
+			assert.NilError(t, err)
+			assert.Equal(t, mode, tt.mode)
+		})
+	}
+}
+
+func TestShellFS_StatInvalidMode(t *testing.T) {
+	fake := NewFakeSession()
+	fake.SetResponse("stat", &FakeResponse{Output: []byte("invalid 100 1234567890")})
+	fs := NewShellFSWithSession(fake)
+	_, err := fs.Stat("/file")
+	assert.ErrorContains(t, err, "invalid permissions")
+}

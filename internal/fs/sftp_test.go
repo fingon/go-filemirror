@@ -3,9 +3,11 @@ package fs
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +17,8 @@ import (
 type fakeSFTPClient struct {
 	files          map[string][]byte
 	modTimes       map[string]time.Time
+	modes          map[string]os.FileMode
+	chmodErr       error
 	actions        []string
 	posixRenameErr error
 }
@@ -22,6 +26,7 @@ type fakeSFTPClient struct {
 func newFakeSFTPClient() *fakeSFTPClient {
 	return &fakeSFTPClient{
 		files:    make(map[string][]byte),
+		modes:    make(map[string]os.FileMode),
 		modTimes: make(map[string]time.Time),
 	}
 }
@@ -30,7 +35,7 @@ func (c *fakeSFTPClient) Stat(path string) (os.FileInfo, error) {
 	if _, ok := c.files[path]; !ok {
 		return nil, os.ErrNotExist
 	}
-	return fakeFileInfo{name: c.base(path), modTime: c.modTimes[path]}, nil
+	return fakeFileInfo{name: c.base(path), modTime: c.modTimes[path], mode: c.modes[path]}, nil
 }
 
 func (c *fakeSFTPClient) Open(path string) (sftpFile, error) {
@@ -86,6 +91,7 @@ func (c *fakeSFTPClient) PosixRename(oldname, newname string) error {
 	}
 	data := c.files[oldname]
 	mtime := c.modTimes[oldname]
+	c.modes[newname] = c.modes[oldname]
 	c.files[newname] = data
 	c.modTimes[newname] = mtime
 	delete(c.files, oldname)
@@ -138,12 +144,13 @@ func (f *fakeSFTPReadFile) Close() error {
 
 type fakeFileInfo struct {
 	name    string
+	mode    os.FileMode
 	modTime time.Time
 }
 
 func (f fakeFileInfo) Name() string       { return f.name }
 func (f fakeFileInfo) Size() int64        { return 0 }
-func (f fakeFileInfo) Mode() os.FileMode  { return 0o644 }
+func (f fakeFileInfo) Mode() os.FileMode  { return f.mode }
 func (f fakeFileInfo) ModTime() time.Time { return f.modTime }
 func (f fakeFileInfo) IsDir() bool        { return false }
 func (f fakeFileInfo) Sys() any           { return nil }
@@ -159,20 +166,20 @@ func TestSFTPFS_StagedReplace(t *testing.T) {
 		{
 			name: "write",
 			run: func(fs *SFTPFS, target string, data []byte, mtime time.Time) error {
-				return fs.Write(target, data, mtime)
+				return fs.Write(target, data, mtime, 0o755)
 			},
 		},
 		{
 			name: "copy from",
 			run: func(fs *SFTPFS, target string, data []byte, mtime time.Time) error {
-				return fs.CopyFrom(bytes.NewReader(data), target, mtime)
+				return fs.CopyFrom(bytes.NewReader(data), target, mtime, 0o755)
 			},
 		},
 		{
 			name:      "rename error cleans temp",
 			renameErr: errors.New("posix rename unsupported"),
 			run: func(fs *SFTPFS, target string, data []byte, mtime time.Time) error {
-				return fs.Write(target, data, mtime)
+				return fs.Write(target, data, mtime, 0o755)
 			},
 			expectErr:        true,
 			expectRemoveTemp: true,
@@ -200,11 +207,12 @@ func TestSFTPFS_StagedReplace(t *testing.T) {
 			assert.Equal(t, client.actions[0], "mkdir:/remote/dir")
 			assert.Equal(t, client.actions[1], "create:"+temp)
 			assert.Equal(t, client.actions[2], "chtimes:"+temp)
-			assert.Equal(t, client.actions[3], "rename:"+temp+"->"+target)
+			assert.Equal(t, client.actions[3], "chmod:"+temp)
+			assert.Equal(t, client.actions[4], "rename:"+temp+"->"+target)
 
 			if tt.expectErr {
 				if tt.expectRemoveTemp {
-					assert.Equal(t, client.actions[4], "remove:"+temp)
+					assert.Equal(t, client.actions[5], "remove:"+temp)
 				}
 				_, ok := client.files[target]
 				assert.Assert(t, !ok, "did not expect final file when replace fails")
@@ -216,5 +224,52 @@ func TestSFTPFS_StagedReplace(t *testing.T) {
 			_, ok := client.files[temp]
 			assert.Assert(t, !ok, "expected temp file to be removed after rename")
 		})
+	}
+}
+
+func (c *fakeSFTPClient) Chmod(path string, mode os.FileMode) error {
+	c.actions = append(c.actions, "chmod:"+path)
+	if c.chmodErr != nil {
+		return c.chmodErr
+	}
+	c.modes[path] = mode
+	return nil
+}
+
+func TestSFTPFS_Permissions(t *testing.T) {
+	const target = "/file"
+	const temp = "/.filemirror.file"
+	permissionErr := errors.New("chmod denied")
+	for _, mode := range []os.FileMode{0o755, 0o664, 0o666, 0o400, 0} {
+		for _, fail := range []bool{false, true} {
+			for _, streaming := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%03o/fail=%t/streaming=%t", mode, fail, streaming), func(t *testing.T) {
+					client := newFakeSFTPClient()
+					old := []byte("old")
+					client.files[target] = old
+					if fail {
+						client.chmodErr = permissionErr
+					}
+					fs := newSFTPFSWithClient(client)
+					var err error
+					if streaming {
+						err = fs.CopyFrom(strings.NewReader("new"), target, time.Now(), mode)
+					} else {
+						err = fs.Write(target, []byte("new"), time.Now(), mode)
+					}
+					if fail {
+						assert.Assert(t, errors.Is(err, permissionErr))
+						assert.DeepEqual(t, client.files[target], old)
+					} else {
+						assert.NilError(t, err)
+						info, err := fs.Stat(target)
+						assert.NilError(t, err)
+						assert.Equal(t, info.Mode, mode)
+					}
+					_, exists := client.files[temp]
+					assert.Assert(t, !exists)
+				})
+			}
+		}
 	}
 }

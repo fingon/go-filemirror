@@ -35,12 +35,12 @@ type Mirror struct {
 }
 
 type Options struct {
-	Bidirectional bool `short:"b" long:"bidirectional" help:"Also sync remote to local if remote is newer"`
-	Force         bool `short:"f" long:"force" help:"Overwrite newer remote files with different sizes in one-way mode"`
+	Bidirectional  bool `short:"b" long:"bidirectional" help:"Also sync remote to local if remote is newer"`
+	Force          bool `short:"f" long:"force" help:"Overwrite newer remote files with different sizes in one-way mode"`
 	Unidirectional bool `long:"unidirectional" help:"Skip newer remote files with different sizes without prompting"`
-	Verbose       bool `short:"v" long:"verbose" help:"Enable verbose logging"`
-	DryRun        bool `short:"n" long:"dry-run" help:"Show what would be done without doing it"`
-	Jobs          int  `short:"j" long:"jobs" default:"0" help:"Number of parallel operations (default: number of CPU cores)"`
+	Verbose        bool `short:"v" long:"verbose" help:"Enable verbose logging"`
+	DryRun         bool `short:"n" long:"dry-run" help:"Show what would be done without doing it"`
+	Jobs           int  `short:"j" long:"jobs" default:"0" help:"Number of parallel operations (default: number of CPU cores)"`
 }
 
 type Config struct {
@@ -425,7 +425,7 @@ func (m *Mirror) syncFile(srcPath, dstPath string) error {
 						slog.Info("Would copy from remote", "src", dstPath, "dst", srcPath)
 						return nil
 					}
-					if err := m.copyFile(dstFS, srcFS, dstPath, srcPath, dstInfo.ModTime); err != nil {
+					if err := m.copyFile(dstFS, srcFS, dstPath, srcPath, dstInfo.ModTime, srcInfo.Mode); err != nil {
 						return fmt.Errorf("failed to copy %s -> %s: %w", dstPath, srcPath, err)
 					}
 					slog.Info("Copied from remote", "src", dstPath, "dst", srcPath)
@@ -444,7 +444,11 @@ func (m *Mirror) syncFile(srcPath, dstPath string) error {
 		return nil
 	}
 
-	if err := m.copyFile(srcFS, dstFS, srcPath, dstPath, srcInfo.ModTime); err != nil {
+	mode := srcInfo.Mode
+	if srcIsRemote && dstInfo != nil {
+		mode = dstInfo.Mode
+	}
+	if err := m.copyFile(srcFS, dstFS, srcPath, dstPath, srcInfo.ModTime, mode); err != nil {
 		return fmt.Errorf("failed to copy %s -> %s: %w", srcPath, dstPath, err)
 	}
 
@@ -565,7 +569,7 @@ func (m *Mirror) isRemotePath(p string) bool {
 	return strings.HasPrefix(p, m.RemotePath)
 }
 
-func (m *Mirror) copyFile(srcFS, dstFS fs.ReadWriter, srcPath, dstPath string, mtime time.Time) error {
+func (m *Mirror) copyFile(srcFS, dstFS fs.ReadWriter, srcPath, dstPath string, mtime time.Time, mode os.FileMode) error {
 	pr, pw := io.Pipe()
 	errCh := make(chan error, 1)
 
@@ -587,13 +591,13 @@ func (m *Mirror) copyFile(srcFS, dstFS fs.ReadWriter, srcPath, dstPath string, m
 
 	var err error
 	if dstFS == m.Remote {
-		err = dstFS.CopyFrom(pr, dstPath, mtime)
+		err = dstFS.CopyFrom(pr, dstPath, mtime, mode)
 	} else {
 		data, readErr := io.ReadAll(pr)
 		if readErr != nil {
 			err = readErr
 		} else {
-			err = dstFS.Write(dstPath, data, mtime)
+			err = dstFS.Write(dstPath, data, mtime, mode)
 		}
 	}
 

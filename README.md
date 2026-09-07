@@ -10,6 +10,8 @@ filemirror [options] <target> <files...>
 
 It will copy local files to remote ones (or local target), if they are more recent.
 
+Copies preserve local owner/group/world read, write, and execute permissions. Remote-to-local copies retain the existing local permissions. Permission-only differences do not trigger a copy or permission update. Directory permissions, ownership, ACLs, and special mode bits are not preserved.
+
 Remote ones are listed if they are more recent than the local one, but are not copied back by default. (This diverges from the original.)
 
 ## Target

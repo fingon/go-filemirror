@@ -1,6 +1,7 @@
 package fs
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -11,6 +12,8 @@ import (
 
 	"golang.org/x/crypto/ssh"
 )
+
+const invalidPermissionsFormat = "invalid permissions: %q"
 
 type ShellFS struct {
 	session Session
@@ -44,7 +47,7 @@ func (fs *ShellFS) Stat(remotePath string) (*FileInfo, error) {
 		}
 	}
 
-	cmd := fmt.Sprintf("stat --printf='%%n %%s %%Y\\n' %s 2>/dev/null || stat -f='%%n %%s %%m' %s 2>/dev/null || ls -la %s", shellQuote(remotePath), shellQuote(remotePath), shellQuote(remotePath))
+	cmd := fmt.Sprintf("stat --printf='%%a %%s %%Y\\n' %s 2>/dev/null || stat -f '%%Lp %%z %%m' %s 2>/dev/null || ls -la %s", shellQuote(remotePath), shellQuote(remotePath), shellQuote(remotePath))
 	out, err := fs.session.CombinedOutput(cmd)
 	if err != nil {
 		outStr := strings.ToLower(string(out))
@@ -58,7 +61,7 @@ func (fs *ShellFS) Stat(remotePath string) (*FileInfo, error) {
 		return nil, os.ErrNotExist
 	}
 	parts := strings.Fields(lines[0])
-	if len(parts) < 3 {
+	if len(parts) != 3 {
 		info, err := fs.lsStat(remotePath)
 		if err != nil {
 			return nil, err
@@ -68,16 +71,21 @@ func (fs *ShellFS) Stat(remotePath string) (*FileInfo, error) {
 
 	mtime, err := strconv.ParseInt(parts[2], 10, 64)
 	if err != nil {
-		mtime = 0
+		return nil, fmt.Errorf("invalid modification time for %s: %w", remotePath, err)
 	}
 
 	size, err := strconv.ParseInt(parts[1], 10, 64)
 	if err != nil {
-		size = 0
+		return nil, fmt.Errorf("invalid size for %s: %w", remotePath, err)
 	}
 
+	mode, err := strconv.ParseUint(parts[0], 8, 32)
+	if err != nil {
+		return nil, fmt.Errorf("invalid permissions for %s: %w", remotePath, err)
+	}
 	return &FileInfo{
 		Name:    path.Base(remotePath),
+		Mode:    os.FileMode(mode).Perm(),
 		Size:    size,
 		ModTime: time.Unix(mtime, 0),
 		IsDir:   isDir,
@@ -95,7 +103,7 @@ func (fs *ShellFS) lsStat(remotePath string) (*FileInfo, error) {
 		return nil, os.ErrNotExist
 	}
 	fields := strings.Fields(lines[0])
-	if len(fields) < 6 {
+	if len(fields) < 7 {
 		if strings.HasPrefix(lines[0], "total ") {
 			return nil, os.ErrNotExist
 		}
@@ -112,10 +120,15 @@ func (fs *ShellFS) lsStat(remotePath string) (*FileInfo, error) {
 		return nil, err
 	}
 
+	mode, err := parsePermissions(fields[0])
+	if err != nil {
+		return nil, err
+	}
 	isDir := fields[0][0] == 'd'
 
 	return &FileInfo{
 		Name:    fields[6],
+		Mode:    mode,
 		Size:    size,
 		ModTime: time.Unix(mtime, 0),
 		IsDir:   isDir,
@@ -135,7 +148,7 @@ func (fs *ShellFS) tempPath(remotePath string) string {
 	return fs.Join(fs.Dir(remotePath), ".filemirror."+fs.Base(remotePath))
 }
 
-func (fs *ShellFS) Write(remotePath string, data []byte, mtime time.Time) error {
+func (fs *ShellFS) Write(remotePath string, data []byte, mtime time.Time, mode os.FileMode) error {
 	dir := fs.Dir(remotePath)
 	if err := fs.MkdirAll(dir); err != nil {
 		return fmt.Errorf("failed to create directory %s: %w", dir, err)
@@ -160,6 +173,9 @@ func (fs *ShellFS) Write(remotePath string, data []byte, mtime time.Time) error 
 	_ = cmd
 	if err := fs.SetMtime(tmpPath, mtime); err != nil {
 		return fmt.Errorf("failed to set mtime on temp file %s: %w", tmpPath, err)
+	}
+	if err := fs.setTempMode(tmpPath, mode); err != nil {
+		return err
 	}
 	replaceCmd := fmt.Sprintf("mv -f %s %s", shellQuote(tmpPath), shellQuote(remotePath))
 	if err := fs.session.Run(replaceCmd); err != nil {
@@ -206,6 +222,10 @@ func (fs *ShellFS) ReadDir(remotePath string) ([]*FileInfo, error) {
 		if len(fields) < 7 {
 			continue
 		}
+		mode, err := parsePermissions(fields[0])
+		if err != nil {
+			return nil, err
+		}
 		isDir := fields[0][0] == 'd'
 		nameIdx := len(fields) - 1
 		name := fields[nameIdx]
@@ -218,6 +238,7 @@ func (fs *ShellFS) ReadDir(remotePath string) ([]*FileInfo, error) {
 
 		result = append(result, &FileInfo{
 			Name:    name,
+			Mode:    mode,
 			Size:    size,
 			ModTime: time.Unix(mtime, 0),
 			IsDir:   isDir,
@@ -271,7 +292,7 @@ func (fs *ShellFS) CopyTo(w io.Writer, remotePath string) error {
 	return err
 }
 
-func (fs *ShellFS) CopyFrom(r io.Reader, remotePath string, mtime time.Time) error {
+func (fs *ShellFS) CopyFrom(r io.Reader, remotePath string, mtime time.Time, mode os.FileMode) error {
 	dir := fs.Dir(remotePath)
 	if err := fs.MkdirAll(dir); err != nil {
 		return fmt.Errorf("failed to create directory %s: %w", dir, err)
@@ -295,6 +316,9 @@ func (fs *ShellFS) CopyFrom(r io.Reader, remotePath string, mtime time.Time) err
 	if err := fs.SetMtime(tmpPath, mtime); err != nil {
 		return fmt.Errorf("failed to set mtime on temp file %s: %w", tmpPath, err)
 	}
+	if err := fs.setTempMode(tmpPath, mode); err != nil {
+		return err
+	}
 	replaceCmd := fmt.Sprintf("mv -f %s %s", shellQuote(tmpPath), shellQuote(remotePath))
 	if err := fs.session.Run(replaceCmd); err != nil {
 		return fmt.Errorf("failed to replace %s with temp file %s: %w", remotePath, tmpPath, err)
@@ -306,6 +330,39 @@ func (fs *ShellFS) CopyFrom(r io.Reader, remotePath string, mtime time.Time) err
 func (fs *ShellFS) Close() error {
 	if fs.session != nil {
 		return fs.session.Close()
+	}
+	return nil
+}
+
+func parsePermissions(value string) (os.FileMode, error) {
+	const (
+		permissionCount     = 9
+		permissionsPerGroup = 3
+		executeIndex        = permissionsPerGroup - 1
+	)
+	if len(value) < permissionCount+1 {
+		return 0, fmt.Errorf(invalidPermissionsFormat, value)
+	}
+	var mode os.FileMode
+	for i, char := range value[1 : permissionCount+1] {
+		expected := "rwx"[i%permissionsPerGroup]
+		switch {
+		case char == rune(expected):
+			mode |= 1 << (permissionCount - 1 - i)
+		case char == '-':
+		case i%permissionsPerGroup == executeIndex && (char == 's' || char == 't'):
+			mode |= 1 << (permissionCount - 1 - i)
+		case i%permissionsPerGroup == executeIndex && (char == 'S' || char == 'T'):
+		default:
+			return 0, fmt.Errorf(invalidPermissionsFormat, value)
+		}
+	}
+	return mode, nil
+}
+
+func (fs *ShellFS) setTempMode(tmpPath string, mode os.FileMode) error {
+	if err := fs.session.Run(fmt.Sprintf("chmod %03o %s", mode.Perm(), shellQuote(tmpPath))); err != nil {
+		return errors.Join(fmt.Errorf("failed to set permissions on %s: %w", tmpPath, err), fs.Remove(tmpPath))
 	}
 	return nil
 }

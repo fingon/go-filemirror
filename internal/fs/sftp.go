@@ -1,6 +1,7 @@
 package fs
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -21,6 +22,7 @@ type sftpClient interface {
 	Stat(path string) (os.FileInfo, error)
 	Open(path string) (sftpFile, error)
 	Create(path string) (sftpFile, error)
+	Chmod(path string, mode os.FileMode) error
 	Chtimes(path string, atime, mtime time.Time) error
 	RemoveDirectory(path string) error
 	Remove(path string) error
@@ -48,6 +50,10 @@ func (a *sftpClientAdapter) Open(path string) (sftpFile, error) {
 
 func (a *sftpClientAdapter) Create(path string) (sftpFile, error) {
 	return a.client.Create(path)
+}
+
+func (a *sftpClientAdapter) Chmod(path string, mode os.FileMode) error {
+	return a.client.Chmod(path, mode)
 }
 
 func (a *sftpClientAdapter) Chtimes(path string, atime, mtime time.Time) error {
@@ -103,6 +109,7 @@ func (fs *SFTPFS) Stat(remotePath string) (*FileInfo, error) {
 		Size:    info.Size(),
 		ModTime: info.ModTime(),
 		IsDir:   info.IsDir(),
+		Mode:    info.Mode().Perm(),
 	}, nil
 }
 
@@ -119,7 +126,7 @@ func (fs *SFTPFS) tempPath(remotePath string) string {
 	return fs.Join(fs.Dir(remotePath), ".filemirror."+fs.Base(remotePath))
 }
 
-func (fs *SFTPFS) Write(remotePath string, data []byte, mtime time.Time) error {
+func (fs *SFTPFS) Write(remotePath string, data []byte, mtime time.Time, mode os.FileMode) error {
 	dir := fs.Dir(remotePath)
 	if err := fs.MkdirAll(dir); err != nil {
 		return fmt.Errorf("failed to create directory %s: %w", dir, err)
@@ -143,6 +150,9 @@ func (fs *SFTPFS) Write(remotePath string, data []byte, mtime time.Time) error {
 	if err := fs.SetMtime(tmpPath, mtime); err != nil {
 		_ = fs.client.Remove(tmpPath)
 		return fmt.Errorf("failed to set mtime on temp file %s: %w", tmpPath, err)
+	}
+	if err := fs.setTempMode(tmpPath, mode); err != nil {
+		return err
 	}
 	if err := fs.client.PosixRename(tmpPath, remotePath); err != nil {
 		_ = fs.client.Remove(tmpPath)
@@ -180,6 +190,7 @@ func (fs *SFTPFS) ReadDir(remotePath string) ([]*FileInfo, error) {
 			Size:    entry.Size(),
 			ModTime: entry.ModTime(),
 			IsDir:   entry.IsDir(),
+			Mode:    entry.Mode().Perm(),
 		})
 	}
 	return result, nil
@@ -224,7 +235,7 @@ func (fs *SFTPFS) CopyTo(w io.Writer, remotePath string) error {
 	return err
 }
 
-func (fs *SFTPFS) CopyFrom(r io.Reader, remotePath string, mtime time.Time) error {
+func (fs *SFTPFS) CopyFrom(r io.Reader, remotePath string, mtime time.Time, mode os.FileMode) error {
 	dir := fs.Dir(remotePath)
 	if err := fs.MkdirAll(dir); err != nil {
 		return fmt.Errorf("failed to create directory %s: %w", dir, err)
@@ -248,6 +259,9 @@ func (fs *SFTPFS) CopyFrom(r io.Reader, remotePath string, mtime time.Time) erro
 		_ = fs.client.Remove(tmpPath)
 		return fmt.Errorf("failed to set mtime on temp file %s: %w", tmpPath, err)
 	}
+	if err := fs.setTempMode(tmpPath, mode); err != nil {
+		return err
+	}
 	if err := fs.client.PosixRename(tmpPath, remotePath); err != nil {
 		_ = fs.client.Remove(tmpPath)
 		return fmt.Errorf("failed to replace %s with temp file %s: %w", remotePath, tmpPath, err)
@@ -260,3 +274,10 @@ func (fs *SFTPFS) Close() error {
 }
 
 var _ io.Closer = (*SFTPFS)(nil)
+
+func (fs *SFTPFS) setTempMode(tmpPath string, mode os.FileMode) error {
+	if err := fs.client.Chmod(tmpPath, mode.Perm()); err != nil {
+		return errors.Join(fmt.Errorf("failed to set permissions on %s: %w", tmpPath, err), fs.client.Remove(tmpPath))
+	}
+	return nil
+}

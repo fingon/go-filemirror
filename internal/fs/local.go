@@ -1,6 +1,7 @@
 package fs
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -9,6 +10,7 @@ import (
 )
 
 type FileInfo struct {
+	Mode    os.FileMode
 	Name    string
 	Size    int64
 	ModTime time.Time
@@ -18,7 +20,7 @@ type FileInfo struct {
 type FS interface {
 	Stat(path string) (*FileInfo, error)
 	Read(path string) ([]byte, error)
-	Write(path string, data []byte, mtime time.Time) error
+	Write(path string, data []byte, mtime time.Time, mode os.FileMode) error
 	Remove(path string) error
 	ReadDir(path string) ([]*FileInfo, error)
 	MkdirAll(path string) error
@@ -44,6 +46,7 @@ func (fs *LocalFS) Stat(path string) (*FileInfo, error) {
 		Size:    info.Size(),
 		ModTime: info.ModTime(),
 		IsDir:   info.IsDir(),
+		Mode:    info.Mode().Perm(),
 	}, nil
 }
 
@@ -55,7 +58,7 @@ func (fs *LocalFS) tempPath(path string) string {
 	return fs.Join(fs.Dir(path), ".filemirror."+fs.Base(path))
 }
 
-func (fs *LocalFS) writeTempAndReplace(path string, data []byte, mtime time.Time) error {
+func (fs *LocalFS) writeTempAndReplace(path string, data []byte, mtime time.Time, mode os.FileMode) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("failed to create directory %s: %w", dir, err)
@@ -63,6 +66,9 @@ func (fs *LocalFS) writeTempAndReplace(path string, data []byte, mtime time.Time
 	tmpPath := fs.tempPath(path)
 	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
 		return fmt.Errorf("failed to write temp file %s: %w", tmpPath, err)
+	}
+	if err := os.Chmod(tmpPath, mode.Perm()); err != nil {
+		return errors.Join(fmt.Errorf("failed to set permissions on %s: %w", tmpPath, err), os.Remove(tmpPath))
 	}
 	if err := os.Chtimes(tmpPath, mtime, mtime); err != nil {
 		_ = os.Remove(tmpPath)
@@ -75,8 +81,8 @@ func (fs *LocalFS) writeTempAndReplace(path string, data []byte, mtime time.Time
 	return nil
 }
 
-func (fs *LocalFS) Write(path string, data []byte, mtime time.Time) error {
-	if err := fs.writeTempAndReplace(path, data, mtime); err != nil {
+func (fs *LocalFS) Write(path string, data []byte, mtime time.Time, mode os.FileMode) error {
+	if err := fs.writeTempAndReplace(path, data, mtime, mode); err != nil {
 		return err
 	}
 	return nil
@@ -102,6 +108,7 @@ func (fs *LocalFS) ReadDir(path string) ([]*FileInfo, error) {
 			Size:    info.Size(),
 			ModTime: info.ModTime(),
 			IsDir:   e.IsDir(),
+			Mode:    info.Mode().Perm(),
 		})
 	}
 	return result, nil
@@ -136,12 +143,12 @@ func (fs *LocalFS) CopyTo(w io.Writer, path string) error {
 	return err
 }
 
-func (fs *LocalFS) CopyFrom(r io.Reader, path string, mtime time.Time) error {
+func (fs *LocalFS) CopyFrom(r io.Reader, path string, mtime time.Time, mode os.FileMode) error {
 	data, err := io.ReadAll(r)
 	if err != nil {
 		return err
 	}
-	if err := fs.writeTempAndReplace(path, data, mtime); err != nil {
+	if err := fs.writeTempAndReplace(path, data, mtime, mode); err != nil {
 		return err
 	}
 	return nil
@@ -154,6 +161,6 @@ func (fs *LocalFS) Close() error {
 type ReadWriter interface {
 	FS
 	CopyTo(w io.Writer, path string) error
-	CopyFrom(r io.Reader, path string, mtime time.Time) error
+	CopyFrom(r io.Reader, path string, mtime time.Time, mode os.FileMode) error
 	Close() error
 }
